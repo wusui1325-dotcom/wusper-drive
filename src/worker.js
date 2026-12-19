@@ -367,7 +367,6 @@ async function pushAdminFcm(env, opts = {}) {
       const payload = {
         message: {
           token,
-          notification: { title: String(title || 'Wusper Drive Admin'), body: String(body || '') },
           data: Object.fromEntries(Object.entries(merged).map(([k, v]) => [k, String(v == null ? '' : v)])),
           android: { priority: 'HIGH' },
         },
@@ -409,9 +408,9 @@ async function sweepAdminReviewFcm(env) {
     await ensureAdminCountersTable(env);
     const seeded = await env.DB.prepare("SELECT value FROM admin_counters WHERE key = 'fcm_review_seeded'").first();
     const rows = await env.DB.prepare(
-      "SELECT id, filename, moderation_status, risk_score FROM files WHERE deleted_at IS NULL AND moderation_status IN ('pending_review', 'quarantined') ORDER BY created_at DESC LIMIT 200"
+      "SELECT id, filename, moderation_status, risk_score, moderation_reason FROM files WHERE deleted_at IS NULL AND moderation_status IN ('pending_review', 'quarantined') ORDER BY created_at DESC LIMIT 200"
     ).all();
-    const files = rows.results || [];
+    const files = (rows.results || []).filter((f) => !String(f.moderation_reason || '').includes('背景安全審核中'));
     const now = Date.now();
     if (!seeded || Number(seeded.value || 0) !== 1) {
       const stmts = files.map((f) => env.DB.prepare(
