@@ -1,0 +1,16 @@
+{
+  "name": "wusper-drive",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-assets.mjs",
+    "dev": "npm run build && wrangler dev",
+    "deploy": "npm run build && wrangler deploy",
+    "db:migrate": "node scripts/db-migrate.mjs --remote",
+    "db:migrate:local": "node scripts/db-migrate.mjs --local"
+  },
+  "devDependencies": {
+    "wrangler": "^3.91.0"
+  }
+}

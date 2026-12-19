@@ -1,0 +1,24 @@
+name = "wusper-drive"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+routes = [
+  { pattern = "drive.wusper.com", custom_domain = true }
+]
+
+# 每日 00:00 (UTC+8) 執行清除排程：刪除「緩衝期」屆滿的檔案
+[triggers]
+crons = ["0 16 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wusper-drive-db"
+database_id = "2d281e20-fd62-4d48-9176-5990aa0b8c72"
+
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "wusper-drive-files"
+
+[[kv_namespaces]]
+binding = "BLOBS"
+id = "b04c264c48844530867ef5fc8396a477"
