@@ -297,6 +297,53 @@ async function bumpAdminCounter(env, key, delta = 1) {
   }
 }
 
+
+const SUPPORT_CATEGORIES = {
+  review_appeal: '檔案審核／誤封申訴',
+  upload_download: '上傳／下載異常',
+  billing: '付款／套餐問題',
+  account: '帳號與登入',
+  other: '其他',
+};
+
+async function ensureSupportTicketsTable(env) {
+  await env.DB.batch([
+    env.DB.prepare(
+      'CREATE TABLE IF NOT EXISTS support_tickets (' +
+      'id TEXT PRIMARY KEY,' +
+      'ticket_no TEXT UNIQUE NOT NULL,' +
+      'owner_id TEXT NOT NULL,' +
+      'username TEXT NOT NULL,' +
+      'category TEXT NOT NULL,' +
+      'category_label TEXT NOT NULL,' +
+      'description TEXT NOT NULL,' +
+      'ref_code TEXT,' +
+      "status TEXT NOT NULL DEFAULT 'open'," +
+      'admin_reply TEXT,' +
+      'admin_note TEXT,' +
+      'replied_by TEXT,' +
+      'replied_at INTEGER,' +
+      'created_at INTEGER NOT NULL,' +
+      'updated_at INTEGER NOT NULL)'
+    ),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_support_tickets_owner ON support_tickets(owner_id, created_at DESC)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status, created_at DESC)'),
+  ]);
+}
+
+function generateTicketNo() {
+  const now = new Date(Date.now() + 8 * 3600 * 1000);
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let tail = '';
+  const buf = new Uint8Array(6);
+  crypto.getRandomValues(buf);
+  for (let i = 0; i < 6; i++) tail += chars[buf[i] % chars.length];
+  return `SUP${y}${m}${d}${tail}`;
+}
+
 async function ensureAdminFcmTable(env) {
   await env.DB.prepare(
     'CREATE TABLE IF NOT EXISTS admin_fcm_tokens (' +
@@ -2946,7 +2993,8 @@ const driveWorkerHandlers = {
       if (!admin) return json({ error: '需要管理員密鑰驗證或 Cloudflare Access 授權' }, 403);
 
       if (method === 'GET' && path === '/api/admin/overview') {
-        const [qPending, qQuar, rOpen, cPend, rRules, hCnt, fTotal] = await env.DB.batch([
+        await ensureSupportTicketsTable(env);
+        const [qPending, qQuar, rOpen, cPend, rRules, hCnt, fTotal, tOpen] = await env.DB.batch([
           env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'pending_review' AND NOT (COALESCE(moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(scan_summary,'') LIKE '%正在派發%' OR COALESCE(scan_summary,'') LIKE '%掃描中%' OR COALESCE(scan_summary,'') LIKE '%排隊中%') AND COALESCE(scan_summary,'') NOT LIKE '%通過%' AND COALESCE(scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(scan_summary,'') NOT LIKE '%已略過%'))"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'quarantined'"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM reports WHERE status IN ('open', 'reviewing')"),
@@ -2954,6 +3002,7 @@ const driveWorkerHandlers = {
           env.DB.prepare('SELECT COUNT(*) AS c FROM moderation_rules WHERE enabled = 1'),
           env.DB.prepare('SELECT COUNT(*) AS c FROM hash_blocklist'),
           env.DB.prepare('SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL'),
+          env.DB.prepare("SELECT COUNT(*) AS c FROM support_tickets WHERE status IN ('open', 'in_progress')"),
         ]);
         const settings = await getModerationSettings(env);
         return json({
@@ -2963,6 +3012,7 @@ const driveWorkerHandlers = {
           quarantined: Number(qQuar.results?.[0]?.c || 0),
           openReports: Number(rOpen.results?.[0]?.c || 0),
           pendingCsam: Number(cPend.results?.[0]?.c || 0),
+          openTickets: Number(tOpen.results?.[0]?.c || 0),
           activeRules: Number(rRules.results?.[0]?.c || 0),
           blockedHashes: Number(hCnt.results?.[0]?.c || 0),
           totalFiles: Number(fTotal.results?.[0]?.c || 0),
@@ -3531,7 +3581,8 @@ const driveWorkerHandlers = {
       
       if (method === 'GET' && path === '/api/admin/events/summary') {
         await expireStalePendingOrders(env);
-        const [ordRes, rptRes, fileRes, csamRes] = await env.DB.batch([
+        await ensureSupportTicketsTable(env);
+        const [ordRes, rptRes, fileRes, csamRes, ticketRes] = await env.DB.batch([
           env.DB.prepare(
             `SELECT o.id, o.order_no, o.item_type, o.item_name, o.amount_cny, o.status, o.created_at, u.username AS owner_name
              FROM orders o LEFT JOIN users u ON o.owner_id = u.id
@@ -3552,6 +3603,10 @@ const driveWorkerHandlers = {
              FROM csam_incidents WHERE compliance_status = 'pending_report'
              ORDER BY created_at DESC LIMIT 10`
           ),
+          env.DB.prepare(
+            `SELECT id, ticket_no, username, category, category_label, description, status, created_at
+             FROM support_tickets WHERE status IN ('open', 'in_progress') ORDER BY created_at DESC LIMIT 20`
+          ),
         ]);
         return json({
           serverTime: Date.now(),
@@ -3559,7 +3614,83 @@ const driveWorkerHandlers = {
           openReports: rptRes.results || [],
           reviewFiles: fileRes.results || [],
           pendingCsam: csamRes.results || [],
+          openTickets: ticketRes.results || [],
         });
+      }
+
+      if (method === 'GET' && path === '/api/admin/tickets') {
+        await ensureSupportTicketsTable(env);
+        const statusFilter = String(url.searchParams.get('status') || 'open').trim();
+        const q = String(url.searchParams.get('q') || '').trim();
+        const limit = Math.min(200, Math.max(10, Number(url.searchParams.get('limit') || 100)));
+
+        let sql = 'SELECT * FROM support_tickets WHERE 1=1';
+        const binds = [];
+        if (statusFilter === 'active') {
+          sql += " AND status IN ('open', 'in_progress')";
+        } else if (['open', 'in_progress', 'replied', 'resolved', 'closed'].includes(statusFilter)) {
+          sql += ' AND status = ?';
+          binds.push(statusFilter);
+        }
+        if (q) {
+          sql += " AND (ticket_no LIKE ? OR username LIKE ? OR description LIKE ? OR COALESCE(ref_code, '') LIKE ? OR category_label LIKE ?)";
+          const like = `%${q}%`;
+          binds.push(like, like, like, like, like);
+        }
+        sql += ' ORDER BY created_at DESC LIMIT ?';
+        binds.push(limit);
+
+        const [rowsRes, cntRes] = await env.DB.batch([
+          env.DB.prepare(sql).bind(...binds),
+          env.DB.prepare('SELECT status, COUNT(*) AS c FROM support_tickets GROUP BY status'),
+        ]);
+        const counts = { open: 0, in_progress: 0, replied: 0, resolved: 0, closed: 0, total: 0 };
+        for (const r of cntRes.results || []) {
+          const c = Number(r.c || 0);
+          if (r.status in counts) counts[r.status] = c;
+          counts.total += c;
+        }
+        return json({ tickets: rowsRes.results || [], counts });
+      }
+
+      const admTicketMatch = path.match(/^\/api\/admin\/tickets\/([A-Za-z0-9_-]+)\/reply$/);
+      if (method === 'POST' && admTicketMatch) {
+        await ensureSupportTicketsTable(env);
+        const ref = admTicketMatch[1];
+        const body = await request.json().catch(() => ({}));
+        const replyText = String(body.reply || '').trim().slice(0, 3000);
+        const noteText = String(body.note || '').trim().slice(0, 400);
+        const reqStatus = String(body.status || '').trim();
+        const validStatuses = ['open', 'in_progress', 'replied', 'resolved', 'closed'];
+        const ticket = await env.DB.prepare('SELECT * FROM support_tickets WHERE id = ? OR ticket_no = ?').bind(ref, ref).first();
+        if (!ticket) return json({ error: '找不到工單' }, 404);
+
+        const nextStatus = validStatuses.includes(reqStatus) ? reqStatus : (replyText ? 'replied' : ticket.status);
+        const now = Date.now();
+        const finalReply = replyText || ticket.admin_reply || null;
+        const finalNote = body.note !== undefined ? (noteText || null) : (ticket.admin_note || null);
+        const repliedAt = replyText ? now : (ticket.replied_at || null);
+        const repliedBy = replyText ? admin.actor : (ticket.replied_by || null);
+
+        await env.DB.prepare(
+          'UPDATE support_tickets SET status = ?, admin_reply = ?, admin_note = ?, replied_by = ?, replied_at = ?, updated_at = ? WHERE id = ?'
+        ).bind(nextStatus, finalReply, finalNote, repliedBy, repliedAt, now, ticket.id).run();
+
+        await logModeration(env, admin.actor, 'ticket', ticket.ticket_no, `ticket_${nextStatus}`, (replyText || noteText || nextStatus).slice(0, 200));
+
+        if (replyText) {
+          await createUserNotification(env, {
+            ownerId: ticket.owner_id,
+            fileId: null,
+            shareCode: ticket.ref_code || null,
+            filename: `${ticket.ticket_no} · ${ticket.category_label}`,
+            kind: 'review_approved',
+            title: `支援工單回覆（${ticket.ticket_no}）`,
+            reason: replyText.slice(0, 220),
+          });
+        }
+        const updated = await env.DB.prepare('SELECT * FROM support_tickets WHERE id = ?').bind(ticket.id).first();
+        return json({ ok: true, ticket: updated });
       }
 
       if (method === 'GET' && path === '/api/admin/orders') {
@@ -4405,7 +4536,59 @@ const driveWorkerHandlers = {
       const authUser = await requireUser(request, env);
       if (!authUser) return json({ error: '請先登入帳號' }, 401);
 
-      if (method === 'GET' && path === '/api/notifications') {
+  
+    // --- User Support Tickets ---
+    if (method === 'GET' && path === '/api/support/tickets') {
+      const authUser = await getAuthUser(request, env);
+      if (!authUser) return json({ error: '請先登入' }, 401);
+      await ensureSupportTicketsTable(env);
+      const rows = await env.DB.prepare(
+        'SELECT id, ticket_no, username, category, category_label, description, ref_code, status, admin_reply, admin_note, replied_at, created_at, updated_at FROM support_tickets WHERE owner_id = ? ORDER BY created_at DESC LIMIT 50'
+      ).bind(authUser.id).all();
+      return json({ tickets: rows.results || [], categories: SUPPORT_CATEGORIES });
+    }
+
+    if (method === 'POST' && path === '/api/support/tickets') {
+      const authUser = await getAuthUser(request, env);
+      if (!authUser) return json({ error: '請先登入後再提交工單' }, 401);
+      await ensureSupportTicketsTable(env);
+      const body = await request.json().catch(() => ({}));
+      const catKey = String(body.category || 'other').trim();
+      const category = SUPPORT_CATEGORIES[catKey] ? catKey : 'other';
+      const categoryLabel = SUPPORT_CATEGORIES[category];
+      const description = String(body.description || '').trim();
+      const refCode = String(body.ref_code || '').trim().slice(0, 40) || null;
+      if (description.length < 5) return json({ error: '請詳細描述您遇到的問題（至少 5 個字）' }, 400);
+      if (description.length > 3000) return json({ error: '問題描述不可超過 3000 字' }, 400);
+
+      const recentCnt = await env.DB.prepare(
+        'SELECT COUNT(*) AS c FROM support_tickets WHERE owner_id = ? AND created_at >= ?'
+      ).bind(authUser.id, Date.now() - 3600 * 1000).first();
+      if (Number(recentCnt?.c || 0) >= 5) {
+        return json({ error: '一小時內最多可提交 5 筆工單，請稍後再試' }, 429);
+      }
+
+      const id = 'tkt_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+      const ticketNo = generateTicketNo();
+      const now = Date.now();
+      await env.DB.prepare(
+        "INSERT INTO support_tickets (id, ticket_no, owner_id, username, category, category_label, description, ref_code, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)"
+      ).bind(id, ticketNo, authUser.id, authUser.username, category, categoryLabel, description, refCode, now, now).run();
+
+      const pushTask = pushAdminFcm(env, {
+        type: 'support_ticket',
+        title: `新支援工單 ${ticketNo}`,
+        body: `${authUser.username} · ${categoryLabel}：${description.replace(/\s+/g, ' ').slice(0, 80)}`,
+        data: { ticket_no: ticketNo, ticket_id: id, category, username: authUser.username },
+      });
+      if (ctx?.waitUntil) ctx.waitUntil(pushTask);
+      else await pushTask;
+
+      const created = await env.DB.prepare('SELECT * FROM support_tickets WHERE id = ?').bind(id).first();
+      return json({ ok: true, ticket: created }, 201);
+    }
+
+    if (method === 'GET' && path === '/api/notifications') {
         const [rowsRes, cntRes] = await env.DB.batch([
           env.DB.prepare(
             'SELECT id, file_id, share_code, filename, kind, title, reason, is_read, created_at FROM user_notifications WHERE owner_id = ? ORDER BY created_at DESC LIMIT 40'

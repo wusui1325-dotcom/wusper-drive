@@ -480,6 +480,9 @@
     if (state.user && view === 'notifications' && (!state.notifications.length || now - state.lastLoadedAt.notifications > 5000)) {
       loadNotifications().then(() => { if (state.view === 'notifications') render(); }).catch(() => {});
     }
+    if (state.user && view === 'support' && (!state.supportTickets.length || now - state.lastLoadedAt.support > 5000)) {
+      loadSupportTickets().then(() => { if (state.view === 'support') render(); }).catch(() => {});
+    }
     if (view === 'admin' && state.adminAuthed && (!state.adminOverview || now - state.lastLoadedAt.admin > STALE_MS)) {
       loadAdminData('all').then(() => { if (state.view === 'admin') render(); }).catch(() => {});
     }
@@ -510,6 +513,23 @@
       if (!el) return;
       el.textContent = label;
       el.classList.toggle('hidden', !state.user || cnt <= 0);
+    });
+  }
+
+
+  async function loadSupportTickets() {
+    if (!state.user) return;
+    return dedupeFetch('support', async () => {
+      state.supportLoading = true;
+      progressBar.start();
+      try {
+        const res = await api('/api/support/tickets');
+        state.supportTickets = res.tickets || [];
+        state.lastLoadedAt.support = Date.now();
+      } finally {
+        state.supportLoading = false;
+        progressBar.done();
+      }
     });
   }
 
@@ -839,6 +859,105 @@
             : ''
         }
       </div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // VIEW: SUPPORT
+  // ---------------------------------------------------------------------------
+  function supportStatusMeta(st) {
+    const map = {
+      open: { label: '待處理', cls: 'pill-warn' },
+      in_progress: { label: '處理中', cls: 'pill-warn' },
+      replied: { label: '已回覆', cls: 'pill-ok' },
+      resolved: { label: '已解決', cls: 'pill-ok' },
+      closed: { label: '已關閉', cls: 'pill-muted' },
+    };
+    return map[st] || { label: st || '待處理', cls: 'pill-muted' };
+  }
+
+  function renderSupportView() {
+    if (!state.user) {
+      return `
+        <div class="page-head"><h1 class="page-title">支援</h1></div>
+        ${renderAuthGate('登入以提交支援工單', '選擇問題類型並詳細描述遇到的狀況，系統會記錄您的用戶名稱以便管理員追蹤與回覆')}`;
+    }
+
+    const tickets = state.supportTickets || [];
+    const listHtml = state.supportLoading && !tickets.length
+      ? '<div class="empty-state">載入工單紀錄中…</div>'
+      : !tickets.length
+        ? '<div class="empty-state">目前尚無工單紀錄，若遇到問題可由上方表單提交。</div>'
+        : tickets.map((t) => {
+            const sm = supportStatusMeta(t.status);
+            return `
+              <div class="ticket-card">
+                <div class="ticket-head">
+                  <div class="ticket-title-row">
+                    <span class="mono ticket-no">${esc(t.ticket_no)}</span>
+                    <span class="pill">${esc(t.category_label || t.category)}</span>
+                    <span class="pill ${sm.cls}">${esc(sm.label)}</span>
+                  </div>
+                  <div class="ticket-time">${esc(fmtDate(t.created_at))}</div>
+                </div>
+                ${t.ref_code ? `<div class="ticket-ref">關聯編號：<span class="mono">${esc(t.ref_code)}</span></div>` : ''}
+                <div class="ticket-desc">${esc(t.description)}</div>
+                ${t.admin_reply ? `
+                  <div class="ticket-reply-box">
+                    <div class="ticket-reply-head">管理員回覆${t.replied_at ? ` · ${esc(fmtDate(t.replied_at))}` : ''}</div>
+                    <div class="ticket-reply-body">${esc(t.admin_reply)}</div>
+                  </div>` : ''}
+              </div>`;
+          }).join('');
+
+    return `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">支援</h1>
+          <p class="page-sub">遇到檔案審核、上傳下載、付款或帳號問題時，可在此提交工單由管理員處理。</p>
+        </div>
+        <button class="btn btn-outline btn-sm" id="btn-refresh-support">重新整理</button>
+      </div>
+
+      <section class="card support-card">
+        <h2 class="card-title">提交新工單</h2>
+        <div class="support-notice">
+          提交工單將會記錄您的用戶名稱（<strong class="mono">${esc(state.user.username)}</strong>），以便管理員核對帳號狀態並回覆處理進度。
+        </div>
+        <form id="support-ticket-form" class="support-form">
+          <div class="support-row">
+            <label class="field">
+              <span class="field-label">問題類型 *</span>
+              <select id="support-category" class="input" required>
+                <option value="review_appeal">檔案審核／誤封申訴</option>
+                <option value="upload_download">上傳／下載異常</option>
+                <option value="billing">付款／套餐問題</option>
+                <option value="account">帳號與登入</option>
+                <option value="other">其他</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">關聯分享碼或訂單號（選填）</span>
+              <input id="support-ref-code" class="input mono" type="text" maxlength="40" placeholder="例如 8ZWDYP 或 WD2026..." />
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">詳細描述遇到的問題 *</span>
+            <textarea id="support-description" class="input support-textarea" rows="5" maxlength="3000" required placeholder="請詳細描述發生時間、操作步驟、錯誤訊息或希望協助的內容（至少 5 字）…"></textarea>
+          </label>
+          <div class="support-actions">
+            <span class="muted-note">管理員回覆後，除了顯示於下方紀錄，也會同步發送站內通知。</span>
+            <button type="submit" class="btn btn-primary" id="btn-submit-support" ${state.supportSubmitting ? 'disabled' : ''}>
+              ${state.supportSubmitting ? '提交中…' : '提交工單'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card support-list-card">
+        <h2 class="card-title">我的工單紀錄（${tickets.length}）</h2>
+        <div class="ticket-list">${listHtml}</div>
+      </section>
+    `;
   }
 
   // ---------------------------------------------------------------------------
@@ -3549,6 +3668,7 @@
     else if (state.view === 'download') mainEl.innerHTML = renderDownloadView();
     else if (state.view === 'billing') mainEl.innerHTML = renderBillingView();
     else if (state.view === 'notifications') mainEl.innerHTML = renderNotificationsView();
+    else if (state.view === 'support') mainEl.innerHTML = renderSupportView();
     else if (state.view === 'admin') mainEl.innerHTML = renderAdminView();
     if (viewChanged) {
       mainEl.classList.remove('view-enter');
@@ -3771,6 +3891,49 @@
         try { await loadNotifications(); render(); toast('已更新'); }
         catch (err) { toast(err.message); }
         finally { btnRefreshNotif.classList.remove('is-spinning'); btnRefreshNotif.disabled = false; }
+      };
+    }
+    const btnRefreshSupport = document.getElementById('btn-refresh-support');
+    if (btnRefreshSupport) {
+      btnRefreshSupport.onclick = async () => {
+        try {
+          state.lastLoadedAt.support = 0;
+          await loadSupportTickets();
+          render();
+          toast('已更新工單紀錄');
+        } catch (err) {
+          toast(err.message || '載入失敗');
+        }
+      };
+    }
+    const supportForm = document.getElementById('support-ticket-form');
+    if (supportForm) {
+      supportForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        if (state.supportSubmitting) return;
+        const category = document.getElementById('support-category')?.value || 'other';
+        const ref_code = (document.getElementById('support-ref-code')?.value || '').trim();
+        const description = (document.getElementById('support-description')?.value || '').trim();
+        if (description.length < 5) {
+          toast('請詳細描述問題（至少 5 個字）');
+          return;
+        }
+        state.supportSubmitting = true;
+        render();
+        try {
+          const res = await api('/api/support/tickets', {
+            method: 'POST',
+            body: JSON.stringify({ category, ref_code, description }),
+          });
+          toast(`工單已提交（${res.ticket?.ticket_no || ''}）`);
+          state.lastLoadedAt.support = 0;
+          await loadSupportTickets();
+        } catch (err) {
+          toast(err.message || '提交失敗');
+        } finally {
+          state.supportSubmitting = false;
+          render();
+        }
       };
     }
     const btnReadAllNotif = document.getElementById('btn-read-all-notif');
@@ -4173,6 +4336,7 @@
     else if (path === '/download') state.view = 'download';
     else if (path === '/billing') state.view = 'billing';
     else if (path === '/notifications') state.view = 'notifications';
+    else if (path === '/support') state.view = 'support';
     else if (path === '/admin') state.view = 'admin';
     else state.view = 'files';
 

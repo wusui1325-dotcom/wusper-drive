@@ -1701,3 +1701,43 @@ svg { flex-shrink: 0; }
     max-width: none;
   }
 }
+
+/* Support Tickets */
+.support-card, .support-list-card { margin-bottom: 16px; }
+.support-notice {
+  background: var(--surface, #f7f7f8);
+  border: 1px solid var(--border, #e5e5e8);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+  color: var(--ink-soft, #404045);
+  margin-bottom: 14px;
+}
+.support-form { display: flex; flex-direction: column; gap: 12px; }
+.support-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 680px) { .support-row { grid-template-columns: 1fr; } }
+.support-textarea { min-height: 112px; resize: vertical; font-family: inherit; line-height: 1.5; }
+.support-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.muted-note { font-size: 12px; color: var(--muted, #76767d); }
+.ticket-list { display: flex; flex-direction: column; gap: 12px; }
+.ticket-card {
+  border: 1px solid var(--border, #e5e5e8);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: #ffffff;
+}
+.ticket-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.ticket-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ticket-no { font-weight: 600; font-size: 13px; }
+.ticket-time { font-size: 12px; color: var(--muted, #76767d); }
+.ticket-ref { font-size: 12px; color: var(--ink-soft, #404045); margin-bottom: 6px; }
+.ticket-desc { font-size: 14px; line-height: 1.6; color: var(--ink, #0a0a0a); white-space: pre-wrap; word-break: break-word; }
+.ticket-reply-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface, #f7f7f8);
+  border-left: 3px solid #0a0a0a;
+}
+.ticket-reply-head { font-size: 12px; font-weight: 600; color: var(--ink, #0a0a0a); margin-bottom: 4px; }
+.ticket-reply-body { font-size: 13px; line-height: 1.6; color: var(--ink-soft, #404045); white-space: pre-wrap; word-break: break-word; }
