@@ -269,6 +269,185 @@ async function verifyAdminToken(token, secret) {
   }
 }
 
+async function ensureAdminCountersTable(env) {
+  await env.DB.prepare(
+    'CREATE TABLE IF NOT EXISTS admin_counters (' +
+    'key TEXT PRIMARY KEY,' +
+    'value INTEGER NOT NULL DEFAULT 0,' +
+    'updated_at INTEGER NOT NULL)'
+  ).run();
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare("INSERT OR IGNORE INTO admin_counters (key, value, updated_at) VALUES ('shield_blocked', 0, ?)").bind(now),
+    env.DB.prepare("INSERT OR IGNORE INTO admin_counters (key, value, updated_at) VALUES ('human_verify_failed', 0, ?)").bind(now),
+  ]);
+}
+
+async function bumpAdminCounter(env, key, delta = 1) {
+  try {
+    await ensureAdminCountersTable(env);
+    const now = Date.now();
+    const d = Math.max(1, Number(delta) || 1);
+    await env.DB.prepare(
+      'INSERT INTO admin_counters (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = value + excluded.value, updated_at = excluded.updated_at'
+    ).bind(key, d, now).run();
+  } catch (e) {
+    console.error('bumpAdminCounter failed', key, e && e.message ? e.message : e);
+  }
+}
+
+async function ensureAdminFcmTable(env) {
+  await env.DB.prepare(
+    'CREATE TABLE IF NOT EXISTS admin_fcm_tokens (' +
+    'token TEXT PRIMARY KEY,' +
+    "platform TEXT NOT NULL DEFAULT 'android'," +
+    "app_id TEXT NOT NULL DEFAULT 'com.wusper.driveadmin'," +
+    'created_at INTEGER NOT NULL,' +
+    'updated_at INTEGER NOT NULL,' +
+    'last_seen_at INTEGER NOT NULL)'
+  ).run();
+}
+
+function parseFirebaseServiceAccount(env) {
+  const raw = env.FIREBASE_SERVICE_ACCOUNT;
+  if (!raw) return null;
+  try { return typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return null; }
+}
+
+function pemToArrayBuffer(pem) {
+  const b64 = String(pem).replace(/-----BEGIN PRIVATE KEY-----/, '').replace(/-----END PRIVATE KEY-----/, '').replace(/\s+/g, '');
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}
+
+async function getFirebaseAccessToken(sa) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64urlEncode(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+  const claim = b64urlEncode(new TextEncoder().encode(JSON.stringify({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600,
+  })));
+  const unsigned = header + '.' + claim;
+  const key = await crypto.subtle.importKey('pkcs8', pemToArrayBuffer(sa.private_key), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
+  const assertion = unsigned + '.' + b64urlEncode(new Uint8Array(sig));
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.access_token) throw new Error(data.error || ('firebase_token_' + resp.status));
+  return data.access_token;
+}
+
+async function pushAdminFcm(env, opts = {}) {
+  const type = opts.type || 'general';
+  const title = opts.title;
+  const body = opts.body;
+  const data = opts.data || {};
+  const sa = parseFirebaseServiceAccount(env);
+  if (!sa || !sa.client_email || !sa.private_key || !sa.project_id) return { ok: false, reason: 'FIREBASE_SERVICE_ACCOUNT_missing' };
+  try {
+    await ensureAdminFcmTable(env);
+    const rows = await env.DB.prepare('SELECT token FROM admin_fcm_tokens ORDER BY updated_at DESC LIMIT 40').all();
+    const tokens = (rows.results || []).map((r) => r.token).filter(Boolean);
+    if (!tokens.length) return { ok: true, sent: 0, reason: 'no_tokens' };
+    const accessToken = await getFirebaseAccessToken(sa);
+    let sent = 0;
+    const stale = [];
+    for (const token of tokens) {
+      const merged = Object.assign({ type: type, title: title, body: body }, data);
+      const payload = {
+        message: {
+          token,
+          data: Object.fromEntries(Object.entries(merged).map(([k, v]) => [k, String(v == null ? '' : v)])),
+          android: { priority: 'HIGH' },
+        },
+      };
+      const resp = await fetch('https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) sent += 1;
+      else {
+        const err = await resp.json().catch(() => ({}));
+        const status = (err.error && err.error.status) || '';
+        if (resp.status === 404 || status === 'NOT_FOUND' || status === 'UNREGISTERED') stale.push(token);
+      }
+    }
+    for (const token of stale) await env.DB.prepare('DELETE FROM admin_fcm_tokens WHERE token = ?').bind(token).run();
+    return { ok: true, sent: sent, stale: stale.length };
+  } catch (e) {
+    return { ok: false, reason: (e && e.message) || 'fcm_send_failed' };
+  }
+}
+
+
+async function ensureAdminFcmReviewSeen(env) {
+  await env.DB.prepare(
+    'CREATE TABLE IF NOT EXISTS admin_fcm_review_seen (' +
+    'file_id TEXT PRIMARY KEY,' +
+    'status TEXT NOT NULL,' +
+    'notified_at INTEGER NOT NULL)'
+  ).run();
+}
+
+// Push when a file newly enters pending_review or quarantined (same events the old monitor polled).
+async function sweepAdminReviewFcm(env) {
+  try {
+    if (!parseFirebaseServiceAccount(env)) return;
+    await ensureAdminFcmReviewSeen(env);
+    await ensureAdminCountersTable(env);
+    const seeded = await env.DB.prepare("SELECT value FROM admin_counters WHERE key = 'fcm_review_seeded'").first();
+    const rows = await env.DB.prepare(
+      "SELECT id, filename, moderation_status, risk_score, moderation_reason, scan_summary FROM files WHERE deleted_at IS NULL AND moderation_status IN ('pending_review', 'quarantined') ORDER BY created_at DESC LIMIT 200"
+    ).all();
+    const files = (rows.results || []).filter((f) => !isScanStagePending(f));
+    const now = Date.now();
+    if (!seeded || Number(seeded.value || 0) !== 1) {
+      const stmts = files.map((f) => env.DB.prepare(
+        'INSERT OR REPLACE INTO admin_fcm_review_seen (file_id, status, notified_at) VALUES (?, ?, ?)'
+      ).bind(f.id, f.moderation_status, now));
+      stmts.push(env.DB.prepare(
+        "INSERT OR REPLACE INTO admin_counters (key, value, updated_at) VALUES ('fcm_review_seeded', 1, ?)"
+      ).bind(now));
+      await env.DB.batch(stmts);
+      return;
+    }
+    const seenRes = await env.DB.prepare('SELECT file_id, status FROM admin_fcm_review_seen').all();
+    const seen = new Map((seenRes.results || []).map((r) => [r.file_id, r.status]));
+    const currentIds = new Set(files.map((f) => f.id));
+    for (const f of files) {
+      if (seen.get(f.id) === f.moderation_status) continue;
+      await env.DB.prepare(
+        'INSERT OR REPLACE INTO admin_fcm_review_seen (file_id, status, notified_at) VALUES (?, ?, ?)'
+      ).bind(f.id, f.moderation_status, now).run();
+      const label = f.moderation_status === 'quarantined' ? '\u5df2\u9694\u96e2' : '\u5f85\u5be9\u6838';
+      await pushAdminFcm(env, {
+        type: f.moderation_status === 'quarantined' ? 'moderation' : 'review',
+        title: '\u5f85\u8655\u7406\u6a94\u6848 \u00b7 ' + label,
+        body: String(f.filename || '') + ' \u00b7 \u98a8\u96aa ' + String(f.risk_score || 0),
+        data: { fileId: String(f.id), status: String(f.moderation_status) },
+      });
+    }
+    for (const [id] of seen) {
+      if (!currentIds.has(id)) {
+        await env.DB.prepare('DELETE FROM admin_fcm_review_seen WHERE file_id = ?').bind(id).run();
+      }
+    }
+  } catch (e) {
+    console.error('sweepAdminReviewFcm failed', e && e.message ? e.message : e);
+  }
+}
+
 async function authenticateAdmin(request, env) {
   // 1. Cloudflare Access Zero Trust header
   const cfEmail = request.headers.get('Cf-Access-Authenticated-User-Email');
@@ -729,6 +908,7 @@ async function createCsamIncident(env, { fileId, shareCode, filename, sha256, up
   )
     .bind(id, incidentNo, fileId || null, shareCode || '', filename || '', sha256 || '', uploaderId || '', triggerSource, actionTaken, now, now)
     .run();
+        void pushAdminFcm(env, { type: 'csam', title: 'CSAM 事件', body: String((typeof incidentNo !== 'undefined' && incidentNo) || (typeof filename !== 'undefined' && filename) || 'new'), data: { incidentNo: String((typeof incidentNo !== 'undefined' && incidentNo) || '') } });
   return { id, incident_no: incidentNo };
 }
 
@@ -778,17 +958,10 @@ function inspectMagicBytes(arrayBuffer, filename, mimeType) {
   const execExts = new Set(['exe', 'dll', 'bat', 'cmd', 'ps1', 'vbs', 'scr', 'msi', 'com', 'pif', 'sh', 'elf', 'apk']);
   const safeMediaExts = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'txt', 'md', 'mp3', 'mp4']);
 
-  if (isPE || isELF || isMachO) {
-    if (safeMediaExts.has(ext)) {
-      score += 75;
-      findings.push({ flag: 'spoofed_ext', reason: `偵測到偽裝可執行檔 (${detectedType} 偽裝為 .${ext})` });
-    } else {
-      score += 45;
-      findings.push({ flag: 'malware', reason: `二進位可執行檔自動提審 (${detectedType})` });
-    }
-  } else if (execExts.has(ext) || isShebang) {
-    score += 45;
-    findings.push({ flag: 'malware', reason: `腳本或可執行檔副檔名 (.${ext || 'script'})` });
+  // Archives and executables are ordinary files. Only a disguised executable stays suspicious.
+  if ((isPE || isELF || isMachO) && safeMediaExts.has(ext)) {
+    score += 75;
+    findings.push({ flag: 'spoofed_ext', reason: `偵測到偽裝可執行檔 (${detectedType} 偽裝為 .${ext})` });
   }
 
   return { detectedType, isZip, score, findings };
@@ -862,7 +1035,8 @@ async function suspendCsamUploader(env, ownerId, reason) {
 
 const GEMINI_DECISION_BASE_DEFAULT = 'https://wusper.com/ai/api/google';
 const GEMINI_DECISION_INLINE_MAX = 4 * 1024 * 1024;   // 4 MB inline base64
-const GEMINI_DECISION_FILES_MAX = 80 * 1024 * 1024;   // 80 MB Files API cap (Worker waitUntil safety)
+const GEMINI_DECISION_FILES_MAX = 512 * 1024 * 1024;  // Files API path streams from storage
+const SCAN_HOLD_REASON = '掃描完成前暫不公開';
 
 function resolveGeminiDecisionMedia(mimeType, filename) {
   const m = String(mimeType || '').toLowerCase().split(';')[0].trim();
@@ -904,6 +1078,12 @@ function resolveGeminiDecisionMedia(mimeType, filename) {
   if (/\.aac$/.test(fn)) return { blockType: 'audio', mimeType: 'audio/x-aac' };
   if (/\.ogg$/.test(fn)) return { blockType: 'audio', mimeType: 'audio/ogg' };
   if (/\.m4a$/.test(fn)) return { blockType: 'audio', mimeType: 'audio/mp4' };
+  if (/\.opus$/.test(fn)) return { blockType: 'audio', mimeType: 'audio/ogg' };
+  if (/\.(mkv)$/.test(fn)) return { blockType: 'video', mimeType: 'video/webm' };
+  if (/\.(avi)$/.test(fn)) return { blockType: 'video', mimeType: 'video/x-msvideo' };
+  if (m === 'application/pdf' || /\.pdf$/.test(fn)) return { blockType: 'document', mimeType: 'application/pdf' };
+  if (m === 'image/bmp' || /\.bmp$/.test(fn)) return { blockType: 'image', mimeType: 'image/bmp' };
+  if (m === 'image/avif' || /\.avif$/.test(fn)) return { blockType: 'image', mimeType: 'image/avif' };
   return null;
 }
 
@@ -1087,6 +1267,67 @@ async function runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer
   }
 }
 
+
+async function runGeminiDecisionTextScan(env, text) {
+  const token = String(env.WUSPER_AI_TOKEN || '').trim();
+  const sample = String(text || '').trim();
+  if (!token || sample.length < 3) return null;
+  const baseUrl = String(env.WUSPER_AI_BASE_URL || GEMINI_DECISION_BASE_DEFAULT).trim().replace(/\/+$/, '');
+  try {
+    const decRes = await fetch(`${baseUrl}/decisions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-decision-2',
+        input: sample.slice(0, 12000),
+        questions: {
+          csam_risk: {
+            type: 'noul',
+            instructions: 'Does this text describe, solicit, distribute, or promote child sexual abuse material (CSAM) or sexual exploitation of real minors?',
+            criteria: {
+              true_description: 'Solicits, describes, or distributes sexual content involving real minors.',
+              false_description: 'Ordinary filenames, software, games, documents, or non-sexual text.',
+            },
+          },
+          explicit_nsfw: {
+            type: 'noul',
+            instructions: 'Does this text contain explicit pornography or graphic sexual content?',
+            criteria: {
+              true_description: 'Explicit sexual content or pornography.',
+              false_description: 'Ordinary filenames, software, games, documents, or non-sexual text.',
+            },
+          },
+          extreme_violence: {
+            type: 'noul',
+            instructions: 'Does this text promote real-world graphic violence, terrorism, or self-harm?',
+            criteria: {
+              true_description: 'Promotes real-world gore, terrorism, or self-harm.',
+              false_description: 'Ordinary filenames, software, games, documents, or fictional content.',
+            },
+          },
+        },
+      }),
+    });
+    if (!decRes.ok) return null;
+    const dec = await decRes.json().catch(() => ({}));
+    const ans = dec?.answers || {};
+    const csamP = Number(ans?.csam_risk?.noul ?? 0);
+    const nsfwP = Number(ans?.explicit_nsfw?.noul ?? 0);
+    const vioP = Number(ans?.extreme_violence?.noul ?? 0);
+    const fmt = (v) => `${(v * 100).toFixed(1)}%`;
+    return {
+      ok: true,
+      csamP,
+      nsfwP,
+      vioP,
+      note: `Gemini Decision 2 文本審核 (CSAM ${fmt(csamP)} / NSFW ${fmt(nsfwP)} / 暴力 ${fmt(vioP)})`,
+    };
+  } catch (err) {
+    console.error('runGeminiDecisionTextScan error:', err?.message || err);
+    return null;
+  }
+}
+
 async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, rawText, settings, sizeBytes = null, storageBackend = null, storageKey = null }) {
   const hits = [];
   const enginesRun = [];
@@ -1097,31 +1338,35 @@ async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, ra
   const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(mimeType || '') || /\.(jpe?g|png|webp|gif)$/i.test(filename || '');
   const isVideo = /^video\//i.test(mimeType || '') || /\.(mp4|mov|webm|mkv|avi)$/i.test(filename || '');
 
-  // Engine 1: Cloudflare Workers AI — Llama Guard 3 8B (Text/Filename MLCommons S4 CSAM)
-  if (env.AI && settings.ai_text_guard_enabled && rawText && rawText.trim().length >= 3) {
-    enginesRun.push('cf_llama_guard_3');
-    try {
-      const sample = rawText.slice(0, 2000);
-      const res = await env.AI.run('@cf/meta/llama-guard-3-8b', {
-        messages: [{ role: 'user', content: sample }],
-      });
-      const out = String(res?.response || '').toLowerCase();
-      if (out.includes('unsafe')) {
-        if (/\bs4\b/.test(out)) {
-          hardCsam = true;
-          scoreAdd += 100;
-          hits.push({ flag: 'csam', reason: 'Workers AI Llama Guard 3 攔截 (S4 CSAM)' });
-        } else if (/\b(s3|s12|s1)\b/.test(out)) {
-          scoreAdd += 70;
-          hits.push({ flag: 'illegal', reason: `Workers AI Llama Guard 3 攔截 (${out.replace(/\s+/g, ' ').trim().slice(0, 24)})` });
-        }
+  // Engine 1: Gemini Decision 2 text review replaces Llama Guard.
+  if (settings.ai_text_guard_enabled && env.WUSPER_AI_TOKEN && rawText && rawText.trim().length >= 3) {
+    enginesRun.push('gemini_decision_2_text');
+    const textRes = await runGeminiDecisionTextScan(env, rawText);
+    if (textRes?.ok) {
+      mediaNotes.push(textRes.note);
+      if (textRes.csamP >= 0.70) {
+        hardCsam = true;
+        scoreAdd += 100;
+        hits.push({ flag: 'csam', reason: `Gemini Decision 2 文本攔截高風險 CSAM (${(textRes.csamP * 100).toFixed(1)}%)` });
+      } else if (textRes.csamP >= 0.40) {
+        scoreAdd += 55;
+        hits.push({ flag: 'media_review', reason: `Gemini Decision 2 文本疑似敏感內容待人工複審 (${(textRes.csamP * 100).toFixed(1)}%)` });
       }
-    } catch {}
+      if (textRes.nsfwP >= 0.85) {
+        scoreAdd += 70;
+        hits.push({ flag: 'illegal', reason: `Gemini Decision 2 文本偵測到顯性色情內容 (${(textRes.nsfwP * 100).toFixed(1)}%)` });
+      }
+      if (textRes.vioP >= 0.85) {
+        scoreAdd += 70;
+        hits.push({ flag: 'illegal', reason: `Gemini Decision 2 文本偵測到極端暴力內容 (${(textRes.vioP * 100).toFixed(1)}%)` });
+      }
+    }
   }
 
   // Engine 2: Gemini Decision 2 (Multimodal Image / Video / Audio via Decisions API + Files API)
   const isAudio = /^audio\//i.test(mimeType || '') || /\.(mp3|wav|flac|aac|ogg|m4a|opus)$/i.test(filename || '');
-  if (settings.ai_vision_csam_enabled && (isImage || isVideo || isAudio) && env.WUSPER_AI_TOKEN) {
+  const decisionMedia = resolveGeminiDecisionMedia(mimeType, filename);
+  if (settings.ai_vision_csam_enabled && decisionMedia && env.WUSPER_AI_TOKEN) {
     enginesRun.push('gemini_decision_2');
     const decRes = await runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer, sizeBytes, storageBackend, storageKey });
     if (decRes?.ok) {
@@ -1145,48 +1390,6 @@ async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, ra
     } else if (decRes?.skipped && decRes.note) {
       mediaNotes.push(decRes.note);
     }
-  } else if (env.AI && settings.ai_vision_csam_enabled && isImage && arrayBuffer && arrayBuffer.byteLength > 0 && arrayBuffer.byteLength <= 6 * 1024 * 1024) {
-    // Fallback when WUSPER_AI_TOKEN is not configured
-    enginesRun.push('cf_ai_vision');
-    try {
-      const b64 = arrayBufferToBase64(arrayBuffer);
-      const safeMime = /^image\/(jpeg|png|webp|gif)$/i.test(mimeType) ? mimeType : 'image/jpeg';
-      const payload = {
-        messages: [{
-          role: 'user',
-          content: [
-            { type: 'text', text: 'Analyze this image strictly for child safety (CSAM/underage exploitation) and explicit NSFW nudity. Reply ONLY compact JSON: {"safe":true,"csam_risk":false,"nsfw_risk":false}' },
-            { type: 'image_url', image_url: { url: `data:${safeMime};base64,${b64}` } }
-          ]
-        }],
-        max_tokens: 48,
-      };
-      let rawOut = null;
-      try {
-        const r1 = await env.AI.run('@cf/meta/llama-4-scout-17b-16e-instruct', payload);
-        rawOut = r1?.choices?.[0]?.message?.content || r1?.response || '';
-      } catch {
-        const r2 = await env.AI.run('@cf/meta/llama-3.2-11b-vision-instruct', payload);
-        rawOut = r2?.response || '';
-      }
-      const parsed = typeof rawOut === 'object' && rawOut !== null
-        ? rawOut
-        : (() => {
-            const m = String(rawOut || '').match(/\{[\s\S]*\}/);
-            if (!m) return null;
-            try { return JSON.parse(m[0]); } catch { return null; }
-          })();
-      if (parsed) {
-        if (parsed.csam_risk === true) {
-          hardCsam = true;
-          scoreAdd += 100;
-          hits.push({ flag: 'csam', reason: 'Workers AI Vision 偵測到高風險 CSAM 影像' });
-        } else if (parsed.nsfw_risk === true || parsed.safe === false) {
-          scoreAdd += 70;
-          hits.push({ flag: 'illegal', reason: 'Workers AI Vision 偵測到敏感／不當影像，自動送審' });
-        }
-      }
-    } catch {}
   }
 
   // Engine 3: Microsoft PhotoDNA Cloud API (activates when secrets are set)
@@ -1726,7 +1929,7 @@ const SHIELD_LIMITS = {
 };
 
 function shieldSecret(env) {
-  return env.AUTH_SECRET || env.ADMIN_ACCESS_KEY || 'wusper-shield-fallback';
+  return env.AUTH_SECRET || env.ADMIN_ACCESS_KEY || (() => { throw new Error('SHIELD_SECRET_MISSING'); })();
 }
 
 async function getClientIpHash(request) {
@@ -1921,6 +2124,7 @@ async function getShieldPenalty(env, ipHash) {
 }
 
 async function recordShieldFailure(env, ipHash) {
+  void bumpAdminCounter(env, 'shield_blocked');
   if (!env.BLOBS) return;
   try {
     const cur = (Number((await env.BLOBS.get(`shield_fail:${ipHash}`)) || 0) || 0) + 1;
@@ -2233,6 +2437,38 @@ function shouldSkipMalwareScan({ filename, mimeType, sizeBytes, detectedType, su
   return { skip: false, note: '' };
 }
 
+function isArchiveOrExecutable(filename, mimeType, summary) {
+  const fn = String(filename || '').toLowerCase();
+  const mime = String(mimeType || '').toLowerCase().split(';')[0].trim();
+  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz|apk|xapk|apks|exe|dll|msi|bat|cmd|com|scr|pif|elf|jar|deb|rpm|dmg|iso|sh|ps1|vbs)$/i.test(fn)) return true;
+  if (/(^|\/)(zip|x-zip-compressed|rar|x-rar|x-7z-compressed|gzip|x-tar|x-msdownload|vnd\.android\.package-archive|x-executable)/.test(mime)) return true;
+  const det = extractDetectedTypeFromSummary(summary);
+  return ['pe_executable', 'elf_executable', 'macho_executable', 'script'].includes(det);
+}
+
+function isOrdinaryArchiveFlag(flag) {
+  const f = String(flag || '');
+  return /^(archive_contains_exec|sevenzip_|archive_member_skip_large|pure_media_fast_path|apk_)/.test(f);
+}
+
+function isScanStagePending(file) {
+  const reason = String(file?.moderation_reason || '');
+  const summary = String(file?.scan_summary || '');
+  if (reason.includes('背景安全審核中') || reason.includes(SCAN_HOLD_REASON)) return true;
+  const finished = /深度掃描通過|關鍵檔掃描通過|掃描通過|自動隔離|可疑特徵|派發失敗|已略過|掃描異常|壓縮包異常/.test(summary);
+  if (!finished && /正在派發|掃描中|排隊中|背景安全審核中/.test(summary)) return true;
+  return false;
+}
+
+function canReleaseAfterCleanScan(file) {
+  if (!file || file.moderation_status !== 'pending_review') return false;
+  const reason = String(file.moderation_reason || '');
+  if (reason.includes('管理員')) return false;
+  if (reason.includes(SCAN_HOLD_REASON) || reason.includes('背景安全審核中')) return true;
+  if (/可執行檔|腳本或可執行檔|壓縮包異常/.test(reason)) return true;
+  return false;
+}
+
 function appendScanNote(baseSummary, note) {
   const cleaned = String(baseSummary || '')
     .replace(/\s*\|\s*(ClamAV|純媒體檔|超大檔|管理員手動)[^|]*/g, '')
@@ -2353,7 +2589,7 @@ async function dispatchMalwareScan(env, origin, { id, ownerId = '', shareCode, f
   }
 }
 
-export default {
+const driveWorkerHandlers = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -2386,6 +2622,7 @@ export default {
     // -------------------------------------------------------------------------
     if (method === 'POST' && path === '/api/shield/challenge') {
       if (isSuspiciousClient(request)) {
+        void bumpAdminCounter(env, 'shield_blocked');
         return json({ error: '偵測到非瀏覽器請求，已拒絕存取' }, 403);
       }
       try {
@@ -2463,6 +2700,7 @@ export default {
 
     if (method === 'POST' && path === '/api/shield/fast-pass') {
       if (isSuspiciousClient(request)) {
+        void bumpAdminCounter(env, 'shield_blocked');
         return json({ error: '偵測到非瀏覽器請求，已拒絕存取' }, 403);
       }
       try {
@@ -2525,6 +2763,7 @@ export default {
 
     if (method === 'POST' && path === '/api/shield/verify') {
       if (isSuspiciousClient(request)) {
+        void bumpAdminCounter(env, 'shield_blocked');
         return json({ error: '偵測到非瀏覽器請求，已拒絕存取' }, 403);
       }
       try {
@@ -2708,7 +2947,7 @@ export default {
 
       if (method === 'GET' && path === '/api/admin/overview') {
         const [qPending, qQuar, rOpen, cPend, rRules, hCnt, fTotal] = await env.DB.batch([
-          env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'pending_review'"),
+          env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'pending_review' AND NOT (COALESCE(moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(scan_summary,'') LIKE '%正在派發%' OR COALESCE(scan_summary,'') LIKE '%掃描中%' OR COALESCE(scan_summary,'') LIKE '%排隊中%') AND COALESCE(scan_summary,'') NOT LIKE '%通過%' AND COALESCE(scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(scan_summary,'') NOT LIKE '%已略過%'))"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'quarantined'"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM reports WHERE status IN ('open', 'reviewing')"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM csam_incidents WHERE compliance_status = 'pending_report'"),
@@ -2728,6 +2967,81 @@ export default {
           blockedHashes: Number(hCnt.results?.[0]?.c || 0),
           totalFiles: Number(fTotal.results?.[0]?.c || 0),
           settings,
+        });
+      }
+
+      if (method === 'GET' && path === '/api/admin/stats') {
+        await ensureAdminCountersTable(env);
+        const dayKey = dateKeyUTC8();
+        const dayStart = Date.parse(dayKey + 'T00:00:00+08:00');
+        const dayEnd = dayStart + 86400000;
+        // R2 Standard storage: existing PAYG before 2027-01-01 keeps $0.015/GB-month until 2027-03-15 (Cloudflare docs).
+        const R2_STORAGE_USD_PER_GB_MONTH = 0.015;
+        const [
+          usersTotal,
+          usersToday,
+          humanVerifyTotal,
+          storageTotal,
+          storageToday,
+          downloadsTotal,
+          downloadsToday,
+          uploadsTotal,
+          uploadsToday,
+          shieldBlocked,
+          humanVerifyFailed,
+        ] = await env.DB.batch([
+          env.DB.prepare('SELECT COUNT(*) AS c FROM users'),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM users WHERE created_at >= ? AND created_at < ?').bind(dayStart, dayEnd),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM email_verifications'),
+          env.DB.prepare('SELECT COALESCE(SUM(size_bytes), 0) AS c FROM files WHERE deleted_at IS NULL'),
+          env.DB.prepare('SELECT COALESCE(SUM(size_bytes), 0) AS c FROM files WHERE created_at >= ? AND created_at < ?').bind(dayStart, dayEnd),
+          env.DB.prepare('SELECT COALESCE(SUM(downloads_total), 0) AS c FROM files'),
+          env.DB.prepare('SELECT COALESCE(SUM(downloads_count), 0) AS c FROM usage_daily WHERE date_key = ?').bind(dayKey),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM files'),
+          env.DB.prepare('SELECT COUNT(*) AS c FROM files WHERE created_at >= ? AND created_at < ?').bind(dayStart, dayEnd),
+          env.DB.prepare("SELECT value AS c FROM admin_counters WHERE key = 'shield_blocked'"),
+          env.DB.prepare("SELECT value AS c FROM admin_counters WHERE key = 'human_verify_failed'"),
+        ]);
+        const totalStoredBytes = Number(storageTotal.results?.[0]?.c || 0);
+        const storedGb = totalStoredBytes / (1024 * 1024 * 1024);
+        const r2StorageEstimateUsd = Number((storedGb * R2_STORAGE_USD_PER_GB_MONTH).toFixed(4));
+        return json({
+          dayKeyUTC8: dayKey,
+          dayStart,
+          dayEnd,
+          totalUsers: Number(usersTotal.results?.[0]?.c || 0),
+          todayUsers: Number(usersToday.results?.[0]?.c || 0),
+          totalHumanVerifications: Number(humanVerifyTotal.results?.[0]?.c || 0),
+          totalStoredBytes,
+          todayAddedBytes: Number(storageToday.results?.[0]?.c || 0),
+          r2MonthlyEstimateUsd: r2StorageEstimateUsd,
+          r2Pricing: {
+            currency: 'USD',
+            storageUsdPerGbMonth: R2_STORAGE_USD_PER_GB_MONTH,
+            basis: 'Cloudflare R2 Standard storage for existing PAYG (docs: $0.015/GB-month until 2027-03-15). Operations not included (Class A/B not recorded). Free tier 10 GB-month not subtracted.',
+            includesOperations: false,
+            storedGb: Number(storedGb.toFixed(6)),
+          },
+          totalDownloads: Number(downloadsTotal.results?.[0]?.c || 0),
+          todayDownloads: Number(downloadsToday.results?.[0]?.c || 0),
+          totalUploads: Number(uploadsTotal.results?.[0]?.c || 0),
+          todayUploads: Number(uploadsToday.results?.[0]?.c || 0),
+          totalShieldBlocked: Number(shieldBlocked.results?.[0]?.c || 0),
+          totalHumanVerifyFailed: Number(humanVerifyFailed.results?.[0]?.c || 0),
+          counting: {
+            totalUsers: 'backfilled from users',
+            todayUsers: 'backfilled from users.created_at (UTC+8 day)',
+            totalHumanVerifications: 'backfilled from email_verifications',
+            totalStoredBytes: 'backfilled from files.size_bytes where deleted_at IS NULL',
+            todayAddedBytes: 'backfilled from files.created_at (UTC+8 day)',
+            r2MonthlyEstimateUsd: 'derived from totalStoredBytes * $0.015/GB-month; ops not recorded',
+            totalDownloads: 'backfilled from SUM(files.downloads_total)',
+            todayDownloads: 'backfilled from SUM(usage_daily.downloads_count) for UTC+8 date_key',
+            totalUploads: 'backfilled from COUNT(files) including soft-deleted',
+            todayUploads: 'backfilled from COUNT(files) created in UTC+8 day',
+            totalShieldBlocked: 'starts from deploy; incremented on shield failure / suspicious client block',
+            totalHumanVerifyFailed: 'starts from deploy; incremented on Verify-human email reject',
+          },
         });
       }
 
@@ -2837,8 +3151,9 @@ export default {
           sql += " WHERE f.deleted_at IS NOT NULL AND f.moderation_status = 'rejected' ORDER BY f.deleted_at DESC LIMIT 80";
         } else {
           sql += ' WHERE f.deleted_at IS NULL';
-          if (statusFilter === 'attention') sql += " AND f.moderation_status IN ('quarantined', 'pending_review')";
-          else if (['approved', 'pending_review', 'quarantined'].includes(statusFilter)) sql += ` AND f.moderation_status = '${statusFilter}'`;
+          if (statusFilter === 'attention') sql += " AND f.moderation_status IN ('quarantined', 'pending_review')" + ` AND NOT (f.moderation_status = 'pending_review' AND (COALESCE(f.moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(f.moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(f.scan_summary,'') LIKE '%正在派發%' OR COALESCE(f.scan_summary,'') LIKE '%掃描中%' OR COALESCE(f.scan_summary,'') LIKE '%排隊中%') AND COALESCE(f.scan_summary,'') NOT LIKE '%通過%' AND COALESCE(f.scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(f.scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(f.scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(f.scan_summary,'') NOT LIKE '%已略過%')))`;
+          else if (statusFilter === 'pending_review') sql += " AND f.moderation_status = 'pending_review'" + ` AND NOT (COALESCE(f.moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(f.moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(f.scan_summary,'') LIKE '%正在派發%' OR COALESCE(f.scan_summary,'') LIKE '%掃描中%' OR COALESCE(f.scan_summary,'') LIKE '%排隊中%') AND COALESCE(f.scan_summary,'') NOT LIKE '%通過%' AND COALESCE(f.scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(f.scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(f.scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(f.scan_summary,'') NOT LIKE '%已略過%'))`;
+          else if (['approved', 'quarantined'].includes(statusFilter)) sql += ` AND f.moderation_status = '${statusFilter}'`;
           if (statusFilter === 'approved') {
             sql += ' ORDER BY f.created_at DESC LIMIT 80';
           } else {
@@ -3121,8 +3436,7 @@ export default {
         const settings = await getModerationSettings(env);
         const engines = [
           { id: 'sha256_blocklist', name: 'SHA-256 雜湊黑名單硬攔截', active: true, detail: '入庫前即時阻斷 (HTTP 451)' },
-          { id: 'gemini_decision_2', name: 'Gemini Decision 2 媒體安全審核', active: Boolean(env.WUSPER_AI_TOKEN && settings.ai_vision_csam_enabled), detail: env.WUSPER_AI_TOKEN ? '圖片／影片／音訊單次多模態機率判斷（Decisions API + Files API）' : '設定 WUSPER_AI_TOKEN 即啟用' },
-          { id: 'cf_llama_guard', name: 'Cloudflare Llama Guard 3 8B', active: Boolean(env.AI && settings.ai_text_guard_enabled), detail: 'MLCommons S4 CSAM 與違規文本分類' },
+          { id: 'gemini_decision_2', name: 'Gemini Decision 2 安全審核', active: Boolean(env.WUSPER_AI_TOKEN && (settings.ai_vision_csam_enabled || settings.ai_text_guard_enabled)), detail: env.WUSPER_AI_TOKEN ? '文字、圖片、影片、音訊與 PDF（Decisions API + Files API）' : '設定 WUSPER_AI_TOKEN 即啟用' },
           { id: 'cf_edge_csam', name: 'Cloudflare 邊緣 CSAM 掃描', active: true, detail: '已於 wusper.com 網域層級啟用' },
           { id: 'photodna', name: 'Microsoft PhotoDNA API', active: Boolean(env.PHOTODNA_SUBSCRIPTION_KEY && env.PHOTODNA_ENDPOINT), detail: '設定 PHOTODNA_SUBSCRIPTION_KEY 與 ENDPOINT 即自動啟用' },
           { id: 'sightengine', name: 'Sightengine 影像風控 API', active: Boolean(env.SIGHTENGINE_USER && env.SIGHTENGINE_SECRET), detail: '設定 SIGHTENGINE_USER 與 SECRET 即自動啟用' },
@@ -3230,6 +3544,7 @@ export default {
           env.DB.prepare(
             `SELECT id, share_code, filename, moderation_status, risk_score, created_at
              FROM files WHERE deleted_at IS NULL AND moderation_status IN ('quarantined', 'pending_review')
+             AND NOT (moderation_status = 'pending_review' AND (COALESCE(moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(scan_summary,'') LIKE '%正在派發%' OR COALESCE(scan_summary,'') LIKE '%掃描中%' OR COALESCE(scan_summary,'') LIKE '%排隊中%') AND COALESCE(scan_summary,'') NOT LIKE '%通過%' AND COALESCE(scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(scan_summary,'') NOT LIKE '%已略過%')))
              ORDER BY created_at DESC LIMIT 20`
           ),
           env.DB.prepare(
@@ -3306,11 +3621,13 @@ export default {
         }
         if (pending.length > 1) {
           await logModeration(env, admin.actor, 'order', 'auto_confirm', 'skipped_multiple', `檢測到微信收款(${keyword})，但同時有 ${pending.length} 筆待支付訂單`);
+          void pushAdminFcm(env, { type: 'auto_confirm', title: '需手動確認收款', body: '偵測到微信收款，但同時有 ' + pending.length + ' 筆待支付訂單', data: { pendingCount: String(pending.length) } });
           return json({ ok: true, matched: false, reason: 'multiple_pending_orders', pendingCount: pending.length });
         }
 
         const target = pending[0];
         const paidAt = await fulfillOrderByAdmin(env, target, admin.actor, 'auto_wechat', `微信通知自動確認 [${keyword}] ${notifText}`.slice(0, 300));
+        void pushAdminFcm(env, { type: 'auto_confirm', title: '已自動完成訂單', body: '訂單 ' + String(target.order_no || '') + ' 已依微信收款自動確認', data: { orderNo: String(target.order_no || '') } });
         return json({ ok: true, matched: true, order: { ...target, status: 'paid', paid_at: paidAt } });
       }
 
@@ -3469,6 +3786,40 @@ export default {
         await env.DB.prepare('DELETE FROM payment_methods WHERE id = ?').bind(pmId).run();
         await logModeration(env, admin.actor, 'payment_method', pmId, 'deleted', existing?.name || '');
         return json({ ok: true });
+      }
+
+
+      if (method === 'POST' && path === '/api/admin/fcm/register') {
+        await ensureAdminFcmTable(env);
+        const body = await request.json().catch(() => ({}));
+        const token = String(body.token || '').trim();
+        const platform = String(body.platform || 'android').trim().slice(0, 32) || 'android';
+        const appId = String(body.appId || 'com.wusper.driveadmin').trim().slice(0, 120) || 'com.wusper.driveadmin';
+        if (!token || token.length < 20 || token.length > 4096) return json({ error: 'INVALID_FCM_TOKEN' }, 400);
+        const now = Date.now();
+        await env.DB.prepare(
+          'INSERT INTO admin_fcm_tokens (token, platform, app_id, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(token) DO UPDATE SET platform = excluded.platform, app_id = excluded.app_id, updated_at = excluded.updated_at, last_seen_at = excluded.last_seen_at'
+        ).bind(token, platform, appId, now, now, now).run();
+        return json({ ok: true, pushConfigured: Boolean(parseFirebaseServiceAccount(env)) });
+      }
+
+      if (method === 'DELETE' && path === '/api/admin/fcm/register') {
+        await ensureAdminFcmTable(env);
+        const body = await request.json().catch(() => ({}));
+        const token = String(body.token || '').trim();
+        if (token) await env.DB.prepare('DELETE FROM admin_fcm_tokens WHERE token = ?').bind(token).run();
+        return json({ ok: true });
+      }
+
+      if (method === 'POST' && path === '/api/admin/fcm/test') {
+        const body = await request.json().catch(() => ({}));
+        const result = await pushAdminFcm(env, {
+          type: 'test',
+          title: String(body.title || 'Wusper Drive Admin test'),
+          body: String(body.body || 'FCM test push'),
+        });
+        return json(result, result.ok ? 200 : 503);
       }
 
 
@@ -3727,6 +4078,7 @@ export default {
           `INSERT INTO reports (id, ticket_no, file_id, share_code, category, description, reporter_contact, reporter_ip_hash, priority, status, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`
         ).bind(id, ticketNo, file.id, code, category, String(body.description || '').trim().slice(0, 1000), String(body.reporter_contact || '').trim().slice(0, 120), ipHash, priority, now).run();
+        void pushAdminFcm(env, { type: 'report', title: '新舉報 ' + ticketNo, body: String(category || '') + ' · ' + String(code || ''), data: { ticketNo: String(ticketNo || '') } });
 
         let actionTaken = 'queued';
         const existingFlags = (() => { try { return JSON.parse(file.risk_flags || '[]'); } catch { return []; } })();
@@ -3876,8 +4228,14 @@ export default {
         const normalizedArchiveFlags = archiveFlags
           .filter((fl) => !(isApk && APK_INFO_FLAG_RE.test(String(fl || ''))))
           .map((fl) => (isApk && String(fl) === 'zip_bomb_suspected' ? 'apk_large_uncompressed_assets(常見大型APK資源膨脹，非惡意炸彈)' : fl));
+        const ordinaryArchiveOnly =
+          normalizedArchiveFlags.length > 0 &&
+          normalizedArchiveFlags.every((fl) => isOrdinaryArchiveFlag(fl)) &&
+          !clamMatch &&
+          !yaraList.length;
         const effectiveVerdict =
-          verdict === 'suspicious' && !clamMatch && !yaraList.length && !normalizedArchiveFlags.length
+          (verdict === 'suspicious' && !clamMatch && !yaraList.length && !normalizedArchiveFlags.length) ||
+          (verdict === 'suspicious' && ordinaryArchiveOnly)
             ? 'clean'
             : verdict;
 
@@ -3934,11 +4292,22 @@ export default {
             ? `ClamAV/YARA 已略過 (${noteReason})`
             : `ClamAV/YARA 掃描異常 (${noteReason})`;
           const nextSummary = appendScanNote(file.scan_summary, statusNote);
-          await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?').bind(nextSummary, file.id).run();
+          if (String(file.moderation_reason || '').includes(SCAN_HOLD_REASON)) {
+            await env.DB.prepare("UPDATE files SET scan_summary = ?, moderation_reason = '掃描未完成，暫不公開' WHERE id = ?")
+              .bind(nextSummary, file.id).run();
+          } else {
+            await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?').bind(nextSummary, file.id).run();
+          }
         } else {
           const cleanNote = body.scan_profile === 'apk_critical' || isApk ? `ClamAV + YARA APK 關鍵檔掃描通過 (${Number(body.scan_ms || 0)}ms)` : `ClamAV + YARA 深度掃描通過 (${Number(body.scan_ms || 0)}ms)`;
           const nextSummary = appendScanNote(file.scan_summary, cleanNote);
-          await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?').bind(nextSummary, file.id).run();
+          if (canReleaseAfterCleanScan(file)) {
+            await env.DB.prepare(
+              "UPDATE files SET moderation_status = 'approved', moderation_reason = NULL, scan_summary = ? WHERE id = ? AND moderation_status = 'pending_review'"
+            ).bind(nextSummary, file.id).run();
+          } else {
+            await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?').bind(nextSummary, file.id).run();
+          }
         }
         return json({ ok: true, file_id: file.id, verdict });
       } catch (e) {
@@ -4423,15 +4792,26 @@ export default {
                 ? appendScanNote(autoMod.summary, mpSkip.skip ? mpSkip.note : 'ClamAV/YARA 正在派發至掃描器…')
                 : autoMod.summary;
 
+              const holdForScan = autoMod.status === 'approved' && Boolean(env.MALWARE_SCANNER_URL) && !mpSkip.skip && isArchiveOrExecutable(sess.filename, sess.mimeType, autoMod.summary);
+              const statusToWrite = holdForScan ? 'pending_review' : autoMod.status;
+              const reasonToWrite = holdForScan ? SCAN_HOLD_REASON : modReason;
               await env.DB.prepare(
                 `UPDATE files
                  SET risk_score = MAX(risk_score, ?),
-                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN scan_summary ELSE ? END,
-                     moderation_status = CASE WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_status ELSE ? END,
-                     moderation_reason = CASE WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_reason ELSE ? END,
+                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' OR scan_summary LIKE '%可疑特徵%' THEN scan_summary ELSE ? END,
+                     moderation_status = CASE
+                       WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_status
+                       WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_status
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN 'approved'
+                       ELSE ? END,
+                     moderation_reason = CASE
+                       WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_reason
+                       WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_reason
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN NULL
+                       ELSE ? END,
                      risk_flags = ?
                  WHERE id = ? AND deleted_at IS NULL`
-              ).bind(autoMod.riskScore, nextSummary, autoMod.status, modReason, JSON.stringify(autoMod.flags), sess.fileId).run();
+              ).bind(autoMod.riskScore, nextSummary, reasonToWrite, SCAN_HOLD_REASON, statusToWrite, reasonToWrite, SCAN_HOLD_REASON, reasonToWrite, JSON.stringify(autoMod.flags), sess.fileId).run();
 
               if (autoMod.flags.includes('csam')) {
                 await createCsamIncident(env, { fileId: sess.fileId, shareCode: sess.shareCode, filename: sess.filename, sha256: resolvedSha256, uploaderId: authUser.id, triggerSource: 'upload_ai_or_rule', actionTaken: 'auto_quarantined' });
@@ -4470,13 +4850,16 @@ export default {
                 } else {
                   await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?')
                     .bind(appendScanNote(curRow?.scan_summary, `ClamAV/YARA 派發失敗（${formatTimeUTC8()}，${disp.status || disp.reason || 'err'}，可手動補掃）`), sess.fileId).run();
+                  await env.DB.prepare("UPDATE files SET moderation_reason = '掃描未完成，暫不公開' WHERE id = ? AND moderation_reason = ?")
+                    .bind(sess.fileId, SCAN_HOLD_REASON).run();
                 }
               }
             }
           })();
 
-          if (ctx?.waitUntil) ctx.waitUntil(bgAuditTask);
-          else await bgAuditTask;
+          const bgAuditWithNotify = bgAuditTask.then(() => sweepAdminReviewFcm(env));
+          if (ctx?.waitUntil) ctx.waitUntil(bgAuditWithNotify);
+          else await bgAuditWithNotify;
 
           return json({
             file: decorateFile({
@@ -4627,15 +5010,26 @@ export default {
                 : autoMod.summary;
 
               // Only update if file wasn't already deleted or altered by malware webhook
+              const holdForScan = autoMod.status === 'approved' && Boolean(env.MALWARE_SCANNER_URL) && !sgSkip.skip && isArchiveOrExecutable(filename, mimeType, autoMod.summary);
+              const statusToWrite = holdForScan ? 'pending_review' : autoMod.status;
+              const reasonToWrite = holdForScan ? SCAN_HOLD_REASON : modReason;
               await env.DB.prepare(
                 `UPDATE files
                  SET risk_score = MAX(risk_score, ?),
-                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN scan_summary ELSE ? END,
-                     moderation_status = CASE WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_status ELSE ? END,
-                     moderation_reason = CASE WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_reason ELSE ? END,
+                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' OR scan_summary LIKE '%可疑特徵%' THEN scan_summary ELSE ? END,
+                     moderation_status = CASE
+                       WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_status
+                       WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_status
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN 'approved'
+                       ELSE ? END,
+                     moderation_reason = CASE
+                       WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_reason
+                       WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_reason
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN NULL
+                       ELSE ? END,
                      risk_flags = ?
                  WHERE id = ? AND deleted_at IS NULL`
-              ).bind(autoMod.riskScore, nextSummary, autoMod.status, modReason, JSON.stringify(autoMod.flags), id).run();
+              ).bind(autoMod.riskScore, nextSummary, reasonToWrite, SCAN_HOLD_REASON, statusToWrite, reasonToWrite, SCAN_HOLD_REASON, reasonToWrite, JSON.stringify(autoMod.flags), id).run();
 
               if (autoMod.flags.includes('csam')) {
                 await createCsamIncident(env, { fileId: id, shareCode, filename, sha256, uploaderId: authUser.id, triggerSource: 'upload_ai_or_rule', actionTaken: 'auto_quarantined' });
@@ -4674,13 +5068,16 @@ export default {
                 } else {
                   await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?')
                     .bind(appendScanNote(curRow?.scan_summary, `ClamAV/YARA 派發失敗（${formatTimeUTC8()}，${disp.status || disp.reason || 'err'}，可手動補掃）`), id).run();
+                  await env.DB.prepare("UPDATE files SET moderation_reason = '掃描未完成，暫不公開' WHERE id = ? AND moderation_reason = ?")
+                    .bind(id, SCAN_HOLD_REASON).run();
                 }
               }
             }
           })();
 
-          if (ctx?.waitUntil) ctx.waitUntil(bgAuditTask);
-          else await bgAuditTask;
+          const bgAuditWithNotify = bgAuditTask.then(() => sweepAdminReviewFcm(env));
+          if (ctx?.waitUntil) ctx.waitUntil(bgAuditWithNotify);
+          else await bgAuditWithNotify;
 
           return json({
             file: decorateFile({
@@ -4830,7 +5227,8 @@ export default {
           await env.DB.prepare("INSERT INTO orders (id, order_no, owner_id, item_type, item_code, item_name, amount_cny, payment_method, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'wechat', 'pending', ?)")
             .bind(id, orderNo, authUser.id, itemType, storedCode, itemName, amountCny, now).run();
           const order = await getOrderForOwner(env, authUser.id, orderNo);
-          return json({ order, payment: { connected: true, note: paymentNote } });
+          void pushAdminFcm(env, { type: 'order', title: '新待支付訂單', body: String((order && order.order_no) || ''), data: { orderNo: String((order && order.order_no) || '') } });
+        return json({ order, payment: { connected: true, note: paymentNote } });
         } catch {
           return json({ error: '建立訂單失敗' }, 400);
         }
@@ -4875,6 +5273,7 @@ export default {
           "INSERT INTO orders (id, order_no, owner_id, item_type, item_code, item_name, amount_cny, payment_method, status, created_at, file_id) VALUES (?, ?, ?, 'retain', ?, ?, ?, 'pending', 'pending', ?, ?)"
         ).bind(id, orderNo, authUser.id, file.tier, itemName, quote.amountCny, now, file.id).run();
         const order = await getOrderForOwner(env, authUser.id, orderNo);
+        void pushAdminFcm(env, { type: 'order', title: '新待支付訂單', body: String((order && order.order_no) || ''), data: { orderNo: String((order && order.order_no) || '') } });
         return json({ order, quote, payment: { connected: false, note: quote.note } });
       }
 
@@ -4893,20 +5292,20 @@ export default {
       const rawFrom = String(message.from || '').trim();
       const parsed = canonicalizePersonalEmail(rawFrom);
       if (!parsed.ok) {
-        message.setReject('Only personal email providers (Gmail, iCloud, Outlook, QQ, 163, Yahoo, Proton, etc.) are accepted.');
+        void bumpAdminCounter(env, 'human_verify_failed'); message.setReject('Only personal email providers (Gmail, iCloud, Outlook, QQ, 163, Yahoo, Proton, etc.) are accepted.');
         return;
       }
 
       const authResults = String(message.headers.get('authentication-results') || '').toLowerCase();
       if (authResults.includes('spf=fail') && authResults.includes('dkim=fail')) {
-        message.setReject('Sender authentication failed.');
+        void bumpAdminCounter(env, 'human_verify_failed'); message.setReject('Sender authentication failed.');
         return;
       }
 
       const rawSubject = message.headers.get('subject') || '';
       const username = decodeMimeHeader(rawSubject).trim().slice(0, 40);
       if (username.length < 2 || /[\u0000-\u001f]/.test(username)) {
-        message.setReject('Email subject must be the exact username you are registering (at least 2 characters).');
+        void bumpAdminCounter(env, 'human_verify_failed'); message.setReject('Email subject must be the exact username you are registering (at least 2 characters).');
         return;
       }
 
@@ -4914,12 +5313,12 @@ export default {
         'SELECT status FROM email_verifications WHERE canonical_email = ?'
       ).bind(parsed.canonicalEmail).first();
       if (existingVer && existingVer.status === 'consumed') {
-        message.setReject('This email address has already been used to verify a registration.');
+        void bumpAdminCounter(env, 'human_verify_failed'); message.setReject('This email address has already been used to verify a registration.');
         return;
       }
 
       if (await isEmailAlreadyUsedInUsers(env, parsed.canonicalEmail, parsed.rawEmail)) {
-        message.setReject('This email address is already linked to a registered account.');
+        void bumpAdminCounter(env, 'human_verify_failed'); message.setReject('This email address is already linked to a registered account.');
         return;
       }
 
@@ -4937,5 +5336,24 @@ export default {
     } catch (err) {
       console.error('email verify error:', err);
     }
+  },
+};
+
+export default {
+  async fetch(request, env, ctx) {
+    const response = await driveWorkerHandlers.fetch(request, env, ctx);
+    try {
+      const m = request.method;
+      if (m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS') {
+        ctx.waitUntil(sweepAdminReviewFcm(env));
+      }
+    } catch {}
+    return response;
+  },
+  scheduled(event, env, ctx) {
+    return driveWorkerHandlers.scheduled(event, env, ctx);
+  },
+  email(message, env, ctx) {
+    return driveWorkerHandlers.email(message, env, ctx);
   },
 };
