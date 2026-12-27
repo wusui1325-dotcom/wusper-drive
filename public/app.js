@@ -82,10 +82,13 @@
     notifUnread: 0,
     notifFilter: 'all',
     notifLoading: false,
+    supportTickets: [],
+    supportLoading: false,
+    supportSubmitting: false,
     shareLoading: false,
     adminLoading: false,
     lastView: '',
-    lastLoadedAt: { files: 0, billing: 0, admin: 0, notifications: 0 },
+    lastLoadedAt: { files: 0, billing: 0, admin: 0, notifications: 0, support: 0 },
     uploadTier: '7d',
     uploadVisibility: 'public',
     queue: [],
@@ -480,7 +483,7 @@
     if (state.user && view === 'notifications' && (!state.notifications.length || now - state.lastLoadedAt.notifications > 5000)) {
       loadNotifications().then(() => { if (state.view === 'notifications') render(); }).catch(() => {});
     }
-    if (state.user && view === 'support' && (!state.supportTickets.length || now - state.lastLoadedAt.support > 5000)) {
+    if (state.user && view === 'support' && (!(state.supportTickets || []).length || now - (state.lastLoadedAt.support || 0) > 5000)) {
       loadSupportTickets().then(() => { if (state.view === 'support') render(); }).catch(() => {});
     }
     if (view === 'admin' && state.adminAuthed && (!state.adminOverview || now - state.lastLoadedAt.admin > STALE_MS)) {
@@ -1036,10 +1039,11 @@
                       <div class="notif-meta">${n.share_code ? `${esc(n.share_code)} · ` : ''}${fmtOrderTime(n.created_at)}</div>
                     </div>
                   </div>
+                  ${(n.file_id && n.kind !== 'review_rejected') || !n.is_read ? `
                   <div class="row-actions">
                     ${n.file_id && n.kind !== 'review_rejected' ? `<button type="button" class="btn btn-sm" data-notif-open-file="${esc(n.file_id)}" data-notif-id="${esc(n.id)}">${ICONS.file}<span>檢視檔案</span></button>` : ''}
                     ${!n.is_read ? `<button type="button" class="btn btn-sm" data-notif-read="${esc(n.id)}">${ICONS.check}<span>已讀</span></button>` : ''}
-                  </div>
+                  </div>` : ''}
                 </div>`).join('')}
             </div>`
       }`;

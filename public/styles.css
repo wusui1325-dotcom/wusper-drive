@@ -1741,3 +1741,56 @@ svg { flex-shrink: 0; }
 }
 .ticket-reply-head { font-size: 12px; font-weight: 600; color: var(--ink, #0a0a0a); margin-bottom: 4px; }
 .ticket-reply-body { font-size: 13px; line-height: 1.6; color: var(--ink-soft, #404045); white-space: pre-wrap; word-break: break-word; }
+
+/* Mobile Layout Polish (Notification Cards, Header, Bottom Nav, Support) */
+@media (max-width: 768px) {
+  .mobile-header {
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .mobile-header .brand {
+    gap: 7px;
+    min-width: 0;
+    flex-shrink: 0;
+  }
+  .mobile-header .brand-name {
+    white-space: nowrap;
+    font-size: 15px;
+  }
+  .mobile-right {
+    gap: 6px;
+    min-width: 0;
+  }
+  .mobile-nav {
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+  .mnav-item {
+    min-width: 0;
+    padding: 5px 2px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  .notif-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px;
+  }
+  .notif-left {
+    width: 100%;
+    gap: 10px;
+  }
+  .notif-body {
+    width: 100%;
+    min-width: 0;
+  }
+  .notif-title, .notif-reason {
+    word-break: break-word;
+  }
+  .notif-card .row-actions:empty {
+    display: none;
+  }
+  .support-actions .btn {
+    width: 100%;
+  }
+}
