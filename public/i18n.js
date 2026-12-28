@@ -81,6 +81,7 @@
     ['詳情與預覽', '详情与预览'],
     ['詳情與處置', '详情与处置'],
     ['詳情與權限', '详情与权限'],
+    ['支援', '支持'],
   ];
 
   // Comprehensive Traditional -> Simplified single-character map covering all UI & backend chars
@@ -111,6 +112,7 @@
     '下載': 'Download',
     '計費': 'Billing',
     '通知': 'Alerts',
+    '支援': 'Support',
     '登入以檢視通知面板': 'Sign in to view notifications',
     '即時接收檔案審核狀態、安全掃描攔截原因與帳號提醒': 'Receive real-time file review status and security scan alerts.',
     '全部標為已讀': 'Mark all read',
@@ -499,6 +501,49 @@
     '此帳號名稱已被使用': 'Username is already taken',
     '操作失敗': 'Operation failed',
     '網路連線異常，上傳中斷': 'Network error, upload interrupted',
+
+    // Support View
+    '登入以提交支援工單': 'Sign in to submit a support ticket',
+    '選擇問題類型並詳細描述遇到的狀況，系統會記錄您的用戶名稱以便管理員追蹤與回覆':
+      'Choose an issue category and describe the problem in detail. Your username will be recorded so admins can track and reply.',
+    '遇到檔案審核、上傳下載、付款或帳號問題時，可在此提交工單由管理員處理。':
+      'Submit a ticket for admin assistance with file reviews, uploads/downloads, billing, or account issues.',
+    '提交新工單': 'Submit a New Ticket',
+    '提交工單將會記錄您的用戶名稱（': 'Submitting a ticket will record your username (',
+    '），以便管理員核對帳號狀態並回覆處理進度。': ') so administrators can verify your account and follow up.',
+    '問題類型 *': 'Issue Category *',
+    '檔案審核／誤封申訴': 'File Review / Appeal',
+    '上傳／下載異常': 'Upload / Download Issue',
+    '付款／套餐問題': 'Billing / Package Issue',
+    '帳號與登入': 'Account & Sign-in',
+    '其他': 'Other',
+    '關聯分享碼或訂單號（選填）': 'Related Share Code or Order No. (Optional)',
+    '例如 8ZWDYP 或 WD2026...': 'e.g. 8ZWDYP or WD2026...',
+    '詳細描述遇到的問題 *': 'Describe the Issue in Detail *',
+    '請詳細描述發生時間、操作步驟、錯誤訊息或希望協助的內容（至少 5 字）…':
+      'Include timing, steps taken, error messages, or what you need help with (at least 5 characters)…',
+    '管理員回覆後，除了顯示於下方紀錄，也會同步發送站內通知。':
+      'Admin replies appear below and are also sent as in-app alerts.',
+    '提交工單': 'Submit Ticket',
+    '提交中…': 'Submitting…',
+    '載入工單紀錄中…': 'Loading tickets…',
+    '目前尚無工單紀錄，若遇到問題可由上方表單提交。':
+      'No tickets yet. Use the form above if you need help.',
+    '關聯編號：': 'Reference: ',
+    '管理員回覆': 'Admin Reply',
+    '待處理': 'Open',
+    '處理中': 'In Progress',
+    '已回覆': 'Replied',
+    '已解決': 'Resolved',
+    '已關閉': 'Closed',
+    '已更新工單紀錄': 'Tickets refreshed',
+    '載入失敗': 'Failed to load',
+    '提交失敗': 'Submission failed',
+    '請詳細描述問題（至少 5 個字）': 'Please describe the issue in detail (at least 5 characters)',
+    '請詳細描述您遇到的問題（至少 5 個字）': 'Please describe the issue in detail (at least 5 characters)',
+    '問題描述不可超過 3000 字': 'Description cannot exceed 3,000 characters',
+    '一小時內最多可提交 5 筆工單，請稍後再試': 'You can submit up to 5 tickets per hour. Please try again later.',
+    '找不到工單': 'Ticket not found',
   };
 
   // Regex pattern rules for parameterized English strings
@@ -535,6 +580,10 @@
     [/^請使用個人郵箱（.+）發信至上方地址.+$/, 'Send an email from a personal provider (Gmail, iCloud, Outlook, QQ, 163, Yahoo, Proton, etc. — no custom domains) to the address above with the exact username as Subject. One email per registration.'],
     [/^目前篩選或關鍵字「(.+)」沒有匹配結果$/, 'No files match "$1"'],
     [/^請先使用個人郵箱寄信至 (.+)，且郵件標題須為「(.+)」完成真人驗證$/, 'Please email $1 from a personal inbox with exact subject "$2" first'],
+    [/^我的工單紀錄（(\d+)）$/, 'My Tickets ($1)'],
+    [/^工單已提交（(.*)）$/, 'Ticket submitted ($1)'],
+    [/^管理員回覆 · (.+)$/, 'Admin Reply · $1'],
+    [/^支援工單回覆（([A-Z0-9]+)）$/, 'Support Ticket Reply ($1)'],
   ];
 
   function translateString(raw, lang = currentLang) {

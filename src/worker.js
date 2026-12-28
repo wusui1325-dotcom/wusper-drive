@@ -4539,8 +4539,6 @@ const driveWorkerHandlers = {
   
     // --- User Support Tickets ---
     if (method === 'GET' && path === '/api/support/tickets') {
-      const authUser = await getAuthUser(request, env);
-      if (!authUser) return json({ error: '請先登入' }, 401);
       await ensureSupportTicketsTable(env);
       const rows = await env.DB.prepare(
         'SELECT id, ticket_no, username, category, category_label, description, ref_code, status, admin_reply, admin_note, replied_at, created_at, updated_at FROM support_tickets WHERE owner_id = ? ORDER BY created_at DESC LIMIT 50'
@@ -4549,8 +4547,6 @@ const driveWorkerHandlers = {
     }
 
     if (method === 'POST' && path === '/api/support/tickets') {
-      const authUser = await getAuthUser(request, env);
-      if (!authUser) return json({ error: '請先登入後再提交工單' }, 401);
       await ensureSupportTicketsTable(env);
       const body = await request.json().catch(() => ({}));
       const catKey = String(body.category || 'other').trim();
