@@ -1193,9 +1193,12 @@ async function runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer
         },
         body: JSON.stringify({ file: { display_name: String(filename || 'media').slice(0, 100) } }),
       });
-      if (!startRes.ok) return null;
+      if (!startRes.ok) {
+        console.error('runGeminiDecisionMediaScan start failed:', startRes.status);
+        return { ok: false, error: `HTTP ${startRes.status}`, note: `Gemini Decision 2 媒體審核失敗（上傳初始化 HTTP ${startRes.status}）` };
+      }
       let uploadUrl = startRes.headers.get('x-goog-upload-url') || startRes.headers.get('X-Goog-Upload-URL');
-      if (!uploadUrl) return null;
+      if (!uploadUrl) return { ok: false, error: 'missing_upload_url', note: 'Gemini Decision 2 媒體審核失敗（缺少上傳位址）' };
       try {
         const u = new URL(uploadUrl);
         const b = new URL(baseUrl);
@@ -1214,12 +1217,15 @@ async function runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer
         },
         body: bodyStream,
       });
-      if (!upRes.ok) return null;
+      if (!upRes.ok) {
+        console.error('runGeminiDecisionMediaScan upload failed:', upRes.status);
+        return { ok: false, error: `HTTP ${upRes.status}`, note: `Gemini Decision 2 媒體審核失敗（上傳 HTTP ${upRes.status}）` };
+      }
       const upMeta = await upRes.json().catch(() => ({}));
       const fileObj = upMeta.file || upMeta;
       const fileName = String(fileObj?.name || '');
       const fileUri = String(fileObj?.uri || '');
-      if (!fileName || !fileUri) return null;
+      if (!fileName || !fileUri) return { ok: false, error: 'missing_file_uri', note: 'Gemini Decision 2 媒體審核失敗（缺少檔案 URI）' };
       uploadedFileId = fileName.split('/').pop();
 
       let state = String(fileObj?.state || 'ACTIVE').toUpperCase();
@@ -1233,7 +1239,7 @@ async function runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer
         const pollData = await pollRes.json().catch(() => ({}));
         const fObj = pollData.file || pollData;
         state = String(fObj?.state || '').toUpperCase();
-        if (state === 'FAILED') return null;
+        if (state === 'FAILED') return { ok: false, error: 'processing_failed', note: 'Gemini Decision 2 媒體轉碼失敗' };
       }
       if (state !== 'ACTIVE') {
         return { skipped: true, note: 'Gemini Decision 2 媒體轉碼逾時，略過此次判斷' };
@@ -1284,7 +1290,10 @@ async function runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer
         },
       }),
     });
-    if (!decRes.ok) return null;
+    if (!decRes.ok) {
+      console.error('runGeminiDecisionMediaScan decisions failed:', decRes.status);
+      return { ok: false, error: `HTTP ${decRes.status}`, note: `Gemini Decision 2 媒體審核失敗（HTTP ${decRes.status}）` };
+    }
     const dec = await decRes.json().catch(() => ({}));
     const ans = dec?.answers || {};
     const csamP = Number(ans?.csam_risk?.noul ?? 0);
@@ -1301,7 +1310,7 @@ async function runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer
     };
   } catch (err) {
     console.error('runGeminiDecisionMediaScan error:', err?.message || err);
-    return null;
+    return { ok: false, error: err?.message || 'fetch_failed', note: `Gemini Decision 2 媒體審核異常（${String(err?.message || '連線失敗').slice(0, 60)}）` };
   } finally {
     if (uploadedFileId) {
       try {
@@ -1355,7 +1364,10 @@ async function runGeminiDecisionTextScan(env, text) {
         },
       }),
     });
-    if (!decRes.ok) return null;
+    if (!decRes.ok) {
+      console.error('runGeminiDecisionTextScan failed:', decRes.status);
+      return { ok: false, error: `HTTP ${decRes.status}`, note: `Gemini Decision 2 文本審核失敗（HTTP ${decRes.status}）` };
+    }
     const dec = await decRes.json().catch(() => ({}));
     const ans = dec?.answers || {};
     const csamP = Number(ans?.csam_risk?.noul ?? 0);
@@ -1371,7 +1383,7 @@ async function runGeminiDecisionTextScan(env, text) {
     };
   } catch (err) {
     console.error('runGeminiDecisionTextScan error:', err?.message || err);
-    return null;
+    return { ok: false, error: err?.message || 'fetch_failed', note: `Gemini Decision 2 文本審核異常（${String(err?.message || '連線失敗').slice(0, 60)}）` };
   }
 }
 
@@ -1387,9 +1399,9 @@ async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, ra
 
   // Engine 1: Gemini Decision 2 text review replaces Llama Guard.
   if (settings.ai_text_guard_enabled && env.WUSPER_AI_TOKEN && rawText && rawText.trim().length >= 3) {
-    enginesRun.push('gemini_decision_2_text');
     const textRes = await runGeminiDecisionTextScan(env, rawText);
     if (textRes?.ok) {
+      enginesRun.push('gemini_decision_2_text');
       mediaNotes.push(textRes.note);
       if (textRes.csamP >= 0.70) {
         hardCsam = true;
@@ -1407,6 +1419,8 @@ async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, ra
         scoreAdd += 70;
         hits.push({ flag: 'illegal', reason: `Gemini Decision 2 文本偵測到極端暴力內容 (${(textRes.vioP * 100).toFixed(1)}%)` });
       }
+    } else if (textRes?.note) {
+      mediaNotes.push(textRes.note);
     }
   }
 
@@ -1414,9 +1428,9 @@ async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, ra
   const isAudio = /^audio\//i.test(mimeType || '') || /\.(mp3|wav|flac|aac|ogg|m4a|opus)$/i.test(filename || '');
   const decisionMedia = resolveGeminiDecisionMedia(mimeType, filename);
   if (settings.ai_vision_csam_enabled && decisionMedia && env.WUSPER_AI_TOKEN) {
-    enginesRun.push('gemini_decision_2');
     const decRes = await runGeminiDecisionMediaScan(env, { filename, mimeType, arrayBuffer, sizeBytes, storageBackend, storageKey });
     if (decRes?.ok) {
+      enginesRun.push('gemini_decision_2');
       mediaNotes.push(decRes.note);
       if (decRes.csamP >= 0.70) {
         hardCsam = true;
@@ -1434,7 +1448,7 @@ async function runMultiEngineCsamScan(env, { filename, mimeType, arrayBuffer, ra
         scoreAdd += 70;
         hits.push({ flag: 'illegal', reason: `Gemini Decision 2 偵測到極端暴力／血腥內容 (${(decRes.vioP * 100).toFixed(1)}%)` });
       }
-    } else if (decRes?.skipped && decRes.note) {
+    } else if (decRes?.note) {
       mediaNotes.push(decRes.note);
     }
   }
@@ -1625,16 +1639,18 @@ async function runAutoModeration(env, { ownerId, filename, mimeType, arrayBuffer
     status = 'pending_review';
   }
 
-  const baseSummary = JSON.stringify({
+  const layers = ['sha256_hash', 'magic_bytes', 'obfuscation_text_rules', 'uploader_trust', ...(aiScan.enginesRun || [])];
+  const baseSummary = formatAutoModSummary({
     detectedType: magic.detectedType,
     score: riskScore,
-    layers: ['sha256_hash', 'magic_bytes', 'obfuscation_text_rules', 'uploader_trust', ...(aiScan.enginesRun || [])],
+    layers,
     reasons,
   });
   const mediaNoteStr = (aiScan.mediaNotes || []).filter(Boolean).join(' | ');
   return {
     status,
     riskScore,
+    detectedType: magic.detectedType,
     flags: Array.from(flags),
     reasons,
     summary: mediaNoteStr ? `${baseSummary} | ${mediaNoteStr}` : baseSummary,
@@ -2458,11 +2474,88 @@ const DANGEROUS_DETECTED_TYPES = new Set([
   'pe_executable', 'elf_executable', 'macho_executable', 'zip', 'rar', '7z', 'gzip', 'script', 'html', 'pdf',
 ]);
 
+const SCAN_STALE_MS = 15 * 60 * 1000;
+
+const DETECTED_TYPE_LABELS = {
+  pe_executable: 'PE 可執行檔',
+  elf_executable: 'ELF 可執行檔',
+  macho_executable: 'Mach-O 可執行檔',
+  script: '腳本檔',
+  zip: 'ZIP 壓縮檔',
+  rar: 'RAR 壓縮檔',
+  '7z': '7z 壓縮檔',
+  gzip: 'GZip 壓縮檔',
+  html: 'HTML 文件',
+  pdf: 'PDF 文件',
+  unknown: '一般檔案',
+};
+
+const DETECTED_TYPE_FROM_LABEL = Object.fromEntries(
+  Object.entries(DETECTED_TYPE_LABELS).map(([k, v]) => [v, k])
+);
+
+const LAYER_LABELS = {
+  sha256_hash: '雜湊',
+  magic_bytes: '檔案頭',
+  obfuscation_text_rules: '文字規則',
+  uploader_trust: '上傳者信譽',
+  gemini_decision_2_text: 'Gemini 文本',
+  gemini_decision_2: 'Gemini 媒體',
+  microsoft_photodna: 'PhotoDNA',
+  sightengine: 'Sightengine',
+  openai_omni_moderation: 'OpenAI 審核',
+  strict_media_pre_review: '媒體先審',
+};
+
+function formatAutoModSummary({ detectedType = 'unknown', score = 0, layers = [], reasons = [] } = {}) {
+  const typeKey = String(detectedType || 'unknown').toLowerCase();
+  const typeLabel = DETECTED_TYPE_LABELS[typeKey] || typeKey;
+  const layerText = Array.isArray(layers) && layers.length
+    ? layers.map((l) => LAYER_LABELS[l] || l).join('、')
+    : '';
+  const reasonText = Array.isArray(reasons) && reasons.length
+    ? `命中：${reasons.join('、')}`
+    : '無異常';
+  const parts = [`風險 ${Number(score || 0)}`, `類型 ${typeLabel}`];
+  if (layerText) parts.push(`規則：${layerText}`);
+  return `自動初審：${reasonText}（${parts.join('｜')}）`;
+}
+
+function formatLegacyScanSummary(summary) {
+  const raw = String(summary || '').trim();
+  if (!raw) return '';
+  const segments = raw.split(/\s*\|\s*/).filter(Boolean);
+  const formatted = segments.map((seg) => {
+    const trimmed = seg.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && ('detectedType' in parsed || 'layers' in parsed || 'score' in parsed)) {
+          return formatAutoModSummary(parsed);
+        }
+      } catch {}
+    }
+    return trimmed;
+  });
+  return formatted.join(' | ');
+}
+
+function inFlightScanSqlClause(alias = '') {
+  const p = alias ? `${alias}.` : '';
+  return `(${p}moderation_status = 'pending_review' AND ${p}created_at >= ? AND (COALESCE(${p}moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(${p}moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(${p}scan_summary,'') LIKE '%正在派發%' OR COALESCE(${p}scan_summary,'') LIKE '%掃描中%' OR COALESCE(${p}scan_summary,'') LIKE '%排隊中%') AND COALESCE(${p}scan_summary,'') NOT LIKE '%通過%' AND COALESCE(${p}scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(${p}scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(${p}scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(${p}scan_summary,'') NOT LIKE '%已略過%')))`;
+}
+
 function extractDetectedTypeFromSummary(summary) {
   try {
     const s = String(summary || '');
     const m = s.match(/"detectedType":"([^"]+)"/);
-    return m ? m[1] : 'unknown';
+    if (m) return m[1];
+    const m2 = s.match(/類型\s*([^｜）|]+)/);
+    if (m2) {
+      const label = m2[1].trim();
+      return DETECTED_TYPE_FROM_LABEL[label] || label;
+    }
+    return 'unknown';
   } catch {
     return 'unknown';
   }
@@ -2484,12 +2577,12 @@ function shouldSkipMalwareScan({ filename, mimeType, sizeBytes, detectedType, su
   return { skip: false, note: '' };
 }
 
-function isArchiveOrExecutable(filename, mimeType, summary) {
+function isArchiveOrExecutable(filename, mimeType, summary, detectedType = '') {
   const fn = String(filename || '').toLowerCase();
   const mime = String(mimeType || '').toLowerCase().split(';')[0].trim();
   if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz|apk|xapk|apks|exe|dll|msi|bat|cmd|com|scr|pif|elf|jar|deb|rpm|dmg|iso|sh|ps1|vbs)$/i.test(fn)) return true;
   if (/(^|\/)(zip|x-zip-compressed|rar|x-rar|x-7z-compressed|gzip|x-tar|x-msdownload|vnd\.android\.package-archive|x-executable)/.test(mime)) return true;
-  const det = extractDetectedTypeFromSummary(summary);
+  const det = String(detectedType || extractDetectedTypeFromSummary(summary) || '').toLowerCase();
   return ['pe_executable', 'elf_executable', 'macho_executable', 'script'].includes(det);
 }
 
@@ -2517,9 +2610,9 @@ function canReleaseAfterCleanScan(file) {
 }
 
 function appendScanNote(baseSummary, note) {
-  const cleaned = String(baseSummary || '')
-    .replace(/\s*\|\s*(ClamAV|純媒體檔|超大檔|管理員手動)[^|]*/g, '')
-    .replace(/^(ClamAV|純媒體檔|超大檔)[^|]*(\|\s*)?/, '')
+  const cleaned = formatLegacyScanSummary(baseSummary)
+    .replace(/\s*\|\s*(ClamAV|純媒體檔|超大檔|管理員手動|管理員已核准)[^|]*/g, '')
+    .replace(/^(ClamAV|純媒體檔|超大檔|管理員已核准)[^|]*(\|\s*)?/, '')
     .trim();
   const combined = cleaned ? `${cleaned} | ${note}` : note;
   return combined.slice(0, 500);
@@ -2994,8 +3087,9 @@ const driveWorkerHandlers = {
 
       if (method === 'GET' && path === '/api/admin/overview') {
         await ensureSupportTicketsTable(env);
+        const inFlightCutoff = Date.now() - SCAN_STALE_MS;
         const [qPending, qQuar, rOpen, cPend, rRules, hCnt, fTotal, tOpen] = await env.DB.batch([
-          env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'pending_review' AND NOT (COALESCE(moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(scan_summary,'') LIKE '%正在派發%' OR COALESCE(scan_summary,'') LIKE '%掃描中%' OR COALESCE(scan_summary,'') LIKE '%排隊中%') AND COALESCE(scan_summary,'') NOT LIKE '%通過%' AND COALESCE(scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(scan_summary,'') NOT LIKE '%已略過%'))"),
+          env.DB.prepare(`SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'pending_review' AND NOT ${inFlightScanSqlClause()}`).bind(inFlightCutoff),
           env.DB.prepare("SELECT COUNT(*) AS c FROM files WHERE deleted_at IS NULL AND moderation_status = 'quarantined'"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM reports WHERE status IN ('open', 'reviewing')"),
           env.DB.prepare("SELECT COUNT(*) AS c FROM csam_incidents WHERE compliance_status = 'pending_report'"),
@@ -3165,7 +3259,7 @@ const driveWorkerHandlers = {
         if (env.MALWARE_SCANNER_URL) {
           const toDispatch = (filesRes.results || []).filter((f) => {
             const sum = String(f.scan_summary || '');
-            if (sum.includes('ClamAV + YARA 深度掃描通過') || sum.includes('純媒體檔（已略過') || sum.includes('>3.5 GB')) return false;
+            if (/ClamAV \+ YARA (深度|APK 關鍵檔)?掃描通過|純媒體檔（已略過|>3\.5 GB|已略過 ClamAV\/YARA/.test(sum)) return false;
             const check = shouldSkipMalwareScan({ filename: f.filename, mimeType: f.mime_type, sizeBytes: f.size_bytes, summary: sum });
             return !check.skip;
           });
@@ -3195,23 +3289,37 @@ const driveWorkerHandlers = {
 
       if (method === 'GET' && path === '/api/admin/queue') {
         const statusFilter = url.searchParams.get('status') || 'attention';
+        const inFlightCutoff = Date.now() - SCAN_STALE_MS;
         let sql = `SELECT f.id, f.share_code, f.filename, f.mime_type, f.size_bytes, f.tier, f.sha256, f.risk_score, f.scan_summary, f.moderation_status, f.moderation_reason, f.risk_flags, f.created_at, f.deleted_at, u.username AS owner_name
                    FROM files f LEFT JOIN users u ON f.owner_id = u.id`;
+        const binds = [];
         if (statusFilter === 'rejected') {
           sql += " WHERE f.deleted_at IS NOT NULL AND f.moderation_status = 'rejected' ORDER BY f.deleted_at DESC LIMIT 80";
         } else {
           sql += ' WHERE f.deleted_at IS NULL';
-          if (statusFilter === 'attention') sql += " AND f.moderation_status IN ('quarantined', 'pending_review')" + ` AND NOT (f.moderation_status = 'pending_review' AND (COALESCE(f.moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(f.moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(f.scan_summary,'') LIKE '%正在派發%' OR COALESCE(f.scan_summary,'') LIKE '%掃描中%' OR COALESCE(f.scan_summary,'') LIKE '%排隊中%') AND COALESCE(f.scan_summary,'') NOT LIKE '%通過%' AND COALESCE(f.scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(f.scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(f.scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(f.scan_summary,'') NOT LIKE '%已略過%')))`;
-          else if (statusFilter === 'pending_review') sql += " AND f.moderation_status = 'pending_review'" + ` AND NOT (COALESCE(f.moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(f.moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(f.scan_summary,'') LIKE '%正在派發%' OR COALESCE(f.scan_summary,'') LIKE '%掃描中%' OR COALESCE(f.scan_summary,'') LIKE '%排隊中%') AND COALESCE(f.scan_summary,'') NOT LIKE '%通過%' AND COALESCE(f.scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(f.scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(f.scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(f.scan_summary,'') NOT LIKE '%已略過%'))`;
-          else if (['approved', 'quarantined'].includes(statusFilter)) sql += ` AND f.moderation_status = '${statusFilter}'`;
+          if (statusFilter === 'attention') {
+            sql += ` AND f.moderation_status IN ('quarantined', 'pending_review') AND NOT ${inFlightScanSqlClause('f')}`;
+            binds.push(inFlightCutoff);
+          } else if (statusFilter === 'pending_review') {
+            sql += ` AND f.moderation_status = 'pending_review' AND NOT ${inFlightScanSqlClause('f')}`;
+            binds.push(inFlightCutoff);
+          } else if (['approved', 'quarantined'].includes(statusFilter)) {
+            sql += ` AND f.moderation_status = '${statusFilter}'`;
+          }
           if (statusFilter === 'approved') {
             sql += ' ORDER BY f.created_at DESC LIMIT 80';
           } else {
             sql += " ORDER BY CASE f.moderation_status WHEN 'quarantined' THEN 1 WHEN 'pending_review' THEN 2 ELSE 3 END, f.risk_score DESC, f.created_at DESC LIMIT 80";
           }
         }
-        const rows = await env.DB.prepare(sql).all();
-        return json({ files: rows.results || [] });
+        const stmt = env.DB.prepare(sql);
+        const rows = binds.length ? await stmt.bind(...binds).all() : await stmt.all();
+        const files = (rows.results || []).map((r) => ({
+          ...r,
+          moderation_reason: r.moderation_reason || '',
+          scan_summary: formatLegacyScanSummary(r.scan_summary),
+        }));
+        return json({ files });
       }
 
       const fileRescanMatch = path.match(/^\/api\/admin\/files\/([A-Za-z0-9_]+)\/rescan$/);
@@ -3271,8 +3379,17 @@ const driveWorkerHandlers = {
 
         const now = Date.now();
         if (action === 'approve') {
-          await env.DB.prepare("UPDATE files SET moderation_status = 'approved', moderation_reason = ? WHERE id = ?")
-            .bind(reason || '管理員審核通過', fileId).run();
+          await clearMalwareScanLock(env, fileId);
+          const staleScanning = /正在派發|自動掃描中|手動補掃中|背景安全審核中/.test(String(file.scan_summary || ''))
+            && !/深度掃描通過|關鍵檔掃描通過|掃描通過|自動隔離|可疑特徵|已略過/.test(String(file.scan_summary || ''));
+          if (staleScanning) {
+            const approvedSum = appendScanNote(file.scan_summary, `管理員已核准（${formatTimeUTC8()}）`);
+            await env.DB.prepare("UPDATE files SET moderation_status = 'approved', moderation_reason = ?, scan_summary = ? WHERE id = ?")
+              .bind(reason || '管理員審核通過', approvedSum, fileId).run();
+          } else {
+            await env.DB.prepare("UPDATE files SET moderation_status = 'approved', moderation_reason = ? WHERE id = ?")
+              .bind(reason || '管理員審核通過', fileId).run();
+          }
           await env.DB.prepare("UPDATE reports SET status = 'dismissed', resolution_note = ?, resolved_at = ? WHERE file_id = ? AND status IN ('open', 'reviewing')")
             .bind(reason || '審核通過放行', now, fileId).run();
           await createUserNotification(env, {
@@ -3383,7 +3500,12 @@ const driveWorkerHandlers = {
                     CASE r.priority WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
                     r.created_at DESC LIMIT 120`
         ).all();
-        return json({ reports: rows.results || [] });
+        const reports = (rows.results || []).map((r) => ({
+          ...r,
+          moderation_reason: r.moderation_reason || '',
+          resolution_note: r.resolution_note || '',
+        }));
+        return json({ reports });
       }
 
       const rptResolveMatch = path.match(/^\/api\/admin\/reports\/([A-Za-z0-9_]+)\/resolve$/);
@@ -3582,6 +3704,7 @@ const driveWorkerHandlers = {
       if (method === 'GET' && path === '/api/admin/events/summary') {
         await expireStalePendingOrders(env);
         await ensureSupportTicketsTable(env);
+        const inFlightCutoff = Date.now() - SCAN_STALE_MS;
         const [ordRes, rptRes, fileRes, csamRes, ticketRes] = await env.DB.batch([
           env.DB.prepare(
             `SELECT o.id, o.order_no, o.item_type, o.item_name, o.amount_cny, o.status, o.created_at, u.username AS owner_name
@@ -3595,9 +3718,9 @@ const driveWorkerHandlers = {
           env.DB.prepare(
             `SELECT id, share_code, filename, moderation_status, risk_score, created_at
              FROM files WHERE deleted_at IS NULL AND moderation_status IN ('quarantined', 'pending_review')
-             AND NOT (moderation_status = 'pending_review' AND (COALESCE(moderation_reason,'') LIKE '%背景安全審核中%' OR COALESCE(moderation_reason,'') LIKE '%掃描完成前暫不公開%' OR ((COALESCE(scan_summary,'') LIKE '%正在派發%' OR COALESCE(scan_summary,'') LIKE '%掃描中%' OR COALESCE(scan_summary,'') LIKE '%排隊中%') AND COALESCE(scan_summary,'') NOT LIKE '%通過%' AND COALESCE(scan_summary,'') NOT LIKE '%可疑特徵%' AND COALESCE(scan_summary,'') NOT LIKE '%派發失敗%' AND COALESCE(scan_summary,'') NOT LIKE '%掃描異常%' AND COALESCE(scan_summary,'') NOT LIKE '%已略過%')))
+             AND NOT ${inFlightScanSqlClause()}
              ORDER BY created_at DESC LIMIT 20`
-          ),
+          ).bind(inFlightCutoff),
           env.DB.prepare(
             `SELECT id, incident_no, filename, trigger_source, created_at
              FROM csam_incidents WHERE compliance_status = 'pending_report'
@@ -4364,11 +4487,18 @@ const driveWorkerHandlers = {
           normalizedArchiveFlags.every((fl) => isOrdinaryArchiveFlag(fl)) &&
           !clamMatch &&
           !yaraList.length;
+        const scanFailedOnly =
+          !clamMatch &&
+          !yaraList.length &&
+          normalizedArchiveFlags.includes('scan_failed') &&
+          normalizedArchiveFlags.every((fl) => fl === 'scan_failed' || isOrdinaryArchiveFlag(fl));
         const effectiveVerdict =
-          (verdict === 'suspicious' && !clamMatch && !yaraList.length && !normalizedArchiveFlags.length) ||
-          (verdict === 'suspicious' && ordinaryArchiveOnly)
-            ? 'clean'
-            : verdict;
+          scanFailedOnly
+            ? 'error'
+            : (verdict === 'suspicious' && !clamMatch && !yaraList.length && !normalizedArchiveFlags.length) ||
+              (verdict === 'suspicious' && ordinaryArchiveOnly)
+              ? 'clean'
+              : verdict;
 
         const findings = [];
         if (clamMatch) findings.push(`ClamAV 命中: ${clamMatch}`);
@@ -4418,10 +4548,10 @@ const driveWorkerHandlers = {
             reason: '可疑代碼特徵待複審',
           });
         } else if (effectiveVerdict === 'skipped' || effectiveVerdict === 'error') {
-          const noteReason = String(body.reason || body.error || (verdict === 'skipped' ? '略過掃描' : '掃描超時或異常')).slice(0, 120);
-          const statusNote = verdict === 'skipped'
+          const noteReason = String(body.reason || body.error || (effectiveVerdict === 'skipped' ? '略過掃描' : '掃描超時或異常')).slice(0, 120);
+          const statusNote = effectiveVerdict === 'skipped'
             ? `ClamAV/YARA 已略過 (${noteReason})`
-            : `ClamAV/YARA 掃描異常 (${noteReason})`;
+            : `ClamAV/YARA 掃描異常 (${noteReason}，可手動補掃)`;
           const nextSummary = appendScanNote(file.scan_summary, statusNote);
           if (String(file.moderation_reason || '').includes(SCAN_HOLD_REASON)) {
             await env.DB.prepare("UPDATE files SET scan_summary = ?, moderation_reason = '掃描未完成，暫不公開' WHERE id = ?")
@@ -4440,8 +4570,9 @@ const driveWorkerHandlers = {
             await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?').bind(nextSummary, file.id).run();
           }
         }
-        return json({ ok: true, file_id: file.id, verdict });
+        return json({ ok: true, file_id: file.id, verdict: effectiveVerdict });
       } catch (e) {
+        console.error('Malware webhook error:', e?.message || e);
         return json({ error: 'Malware webhook 處理失敗' }, 400);
       }
     }
@@ -4966,27 +5097,27 @@ const driveWorkerHandlers = {
               const headBuf = headObj ? await headObj.arrayBuffer() : new ArrayBuffer(0);
               const autoMod = await runAutoModeration(env, { ownerId: authUser.id, filename: sess.filename, mimeType: sess.mimeType, arrayBuffer: headBuf, sizeBytes: sess.sizeBytes, storageBackend: 'r2', storageKey: sess.storageKey });
               const modReason = autoMod.reasons.length ? `自動審核（風險 ${autoMod.riskScore}）：${autoMod.reasons.join('、')}` : null;
-              const mpSkip = shouldSkipMalwareScan({ filename: sess.filename, mimeType: sess.mimeType, sizeBytes: sess.sizeBytes, summary: autoMod.summary });
+              const mpSkip = shouldSkipMalwareScan({ filename: sess.filename, mimeType: sess.mimeType, sizeBytes: sess.sizeBytes, detectedType: autoMod.detectedType, summary: autoMod.summary });
               const nextSummary = env.MALWARE_SCANNER_URL
                 ? appendScanNote(autoMod.summary, mpSkip.skip ? mpSkip.note : 'ClamAV/YARA 正在派發至掃描器…')
                 : autoMod.summary;
 
-              const holdForScan = autoMod.status === 'approved' && Boolean(env.MALWARE_SCANNER_URL) && !mpSkip.skip && isArchiveOrExecutable(sess.filename, sess.mimeType, autoMod.summary);
+              const holdForScan = autoMod.status === 'approved' && Boolean(env.MALWARE_SCANNER_URL) && !mpSkip.skip && isArchiveOrExecutable(sess.filename, sess.mimeType, autoMod.summary, autoMod.detectedType);
               const statusToWrite = holdForScan ? 'pending_review' : autoMod.status;
               const reasonToWrite = holdForScan ? SCAN_HOLD_REASON : modReason;
               await env.DB.prepare(
                 `UPDATE files
                  SET risk_score = MAX(risk_score, ?),
-                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' OR scan_summary LIKE '%可疑特徵%' THEN scan_summary ELSE ? END,
+                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' OR scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%掃描異常%' OR scan_summary LIKE '%已略過%' THEN scan_summary ELSE ? END,
                      moderation_status = CASE
                        WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_status
                        WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_status
-                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN 'approved'
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%' OR scan_summary LIKE '%掃描通過%') THEN 'approved'
                        ELSE ? END,
                      moderation_reason = CASE
                        WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_reason
                        WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_reason
-                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN NULL
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%' OR scan_summary LIKE '%掃描通過%') THEN NULL
                        ELSE ? END,
                      risk_flags = ?
                  WHERE id = ? AND deleted_at IS NULL`
@@ -5024,7 +5155,7 @@ const driveWorkerHandlers = {
                 const disp = await dispatchMalwareScan(env, url.origin, { id: sess.fileId, ownerId: authUser.id, shareCode: sess.shareCode, filename: sess.filename, mimeType: sess.mimeType, sha256: resolvedSha256, sizeBytes: sess.sizeBytes });
                 if (disp.ok) {
                   await setMalwareScanLock(env, sess.fileId, sess.sizeBytes);
-                  await env.DB.prepare("UPDATE files SET scan_summary = CASE WHEN scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%自動隔離%' THEN scan_summary ELSE ? END WHERE id = ?")
+                  await env.DB.prepare("UPDATE files SET scan_summary = CASE WHEN scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%' OR scan_summary LIKE '%掃描通過%' OR scan_summary LIKE '%自動隔離%' OR scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%掃描異常%' OR scan_summary LIKE '%已略過%' THEN scan_summary ELSE ? END WHERE id = ?")
                     .bind(appendScanNote(curRow?.scan_summary, formatScanningStatusNote(sess.sizeBytes, Date.now(), false, sess.filename)), sess.fileId).run();
                 } else {
                   await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?')
@@ -5183,28 +5314,28 @@ const driveWorkerHandlers = {
             try {
               const autoMod = await runAutoModeration(env, { ownerId: authUser.id, filename, mimeType, arrayBuffer, sizeBytes, storageBackend: backend, storageKey });
               const modReason = autoMod.reasons.length ? `自動審核（風險 ${autoMod.riskScore}）：${autoMod.reasons.join('、')}` : null;
-              const sgSkip = shouldSkipMalwareScan({ filename, mimeType, sizeBytes, summary: autoMod.summary });
+              const sgSkip = shouldSkipMalwareScan({ filename, mimeType, sizeBytes, detectedType: autoMod.detectedType, summary: autoMod.summary });
               const nextSummary = env.MALWARE_SCANNER_URL
                 ? appendScanNote(autoMod.summary, sgSkip.skip ? sgSkip.note : 'ClamAV/YARA 正在派發至掃描器…')
                 : autoMod.summary;
 
               // Only update if file wasn't already deleted or altered by malware webhook
-              const holdForScan = autoMod.status === 'approved' && Boolean(env.MALWARE_SCANNER_URL) && !sgSkip.skip && isArchiveOrExecutable(filename, mimeType, autoMod.summary);
+              const holdForScan = autoMod.status === 'approved' && Boolean(env.MALWARE_SCANNER_URL) && !sgSkip.skip && isArchiveOrExecutable(filename, mimeType, autoMod.summary, autoMod.detectedType);
               const statusToWrite = holdForScan ? 'pending_review' : autoMod.status;
               const reasonToWrite = holdForScan ? SCAN_HOLD_REASON : modReason;
               await env.DB.prepare(
                 `UPDATE files
                  SET risk_score = MAX(risk_score, ?),
-                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' OR scan_summary LIKE '%可疑特徵%' THEN scan_summary ELSE ? END,
+                     scan_summary = CASE WHEN scan_summary LIKE '%ClamAV + YARA%' OR scan_summary LIKE '%惡意程式自動隔離%' OR scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%掃描異常%' OR scan_summary LIKE '%已略過%' THEN scan_summary ELSE ? END,
                      moderation_status = CASE
                        WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_status
                        WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_status
-                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN 'approved'
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%' OR scan_summary LIKE '%掃描通過%') THEN 'approved'
                        ELSE ? END,
                      moderation_reason = CASE
                        WHEN moderation_status = 'quarantined' OR moderation_status = 'rejected' THEN moderation_reason
                        WHEN scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%惡意程式自動隔離%' THEN moderation_reason
-                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%') THEN NULL
+                       WHEN ? = ? AND (scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%' OR scan_summary LIKE '%掃描通過%') THEN NULL
                        ELSE ? END,
                      risk_flags = ?
                  WHERE id = ? AND deleted_at IS NULL`
@@ -5242,7 +5373,7 @@ const driveWorkerHandlers = {
                 const disp = await dispatchMalwareScan(env, url.origin, { id, ownerId: authUser.id, shareCode, filename, mimeType, sha256, sizeBytes });
                 if (disp.ok) {
                   await setMalwareScanLock(env, id, sizeBytes);
-                  await env.DB.prepare("UPDATE files SET scan_summary = CASE WHEN scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%自動隔離%' THEN scan_summary ELSE ? END WHERE id = ?")
+                  await env.DB.prepare("UPDATE files SET scan_summary = CASE WHEN scan_summary LIKE '%深度掃描通過%' OR scan_summary LIKE '%關鍵檔掃描通過%' OR scan_summary LIKE '%掃描通過%' OR scan_summary LIKE '%自動隔離%' OR scan_summary LIKE '%可疑特徵%' OR scan_summary LIKE '%掃描異常%' OR scan_summary LIKE '%已略過%' THEN scan_summary ELSE ? END WHERE id = ?")
                     .bind(appendScanNote(curRow?.scan_summary, formatScanningStatusNote(sizeBytes, Date.now(), false, filename)), id).run();
                 } else {
                   await env.DB.prepare('UPDATE files SET scan_summary = ? WHERE id = ?')

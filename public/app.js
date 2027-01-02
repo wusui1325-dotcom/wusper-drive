@@ -64,6 +64,56 @@
     rejected: '已下架',
   };
 
+  const SCAN_TYPE_LABELS = {
+    pe_executable: 'PE 可執行檔',
+    elf_executable: 'ELF 可執行檔',
+    macho_executable: 'Mach-O 可執行檔',
+    script: '腳本檔',
+    zip: 'ZIP 壓縮檔',
+    rar: 'RAR 壓縮檔',
+    '7z': '7z 壓縮檔',
+    gzip: 'GZip 壓縮檔',
+    html: 'HTML 文件',
+    pdf: 'PDF 文件',
+    unknown: '一般檔案',
+  };
+
+  const SCAN_LAYER_LABELS = {
+    sha256_hash: '雜湊',
+    magic_bytes: '檔案頭',
+    obfuscation_text_rules: '文字規則',
+    uploader_trust: '上傳者信譽',
+    gemini_decision_2_text: 'Gemini 文本',
+    gemini_decision_2: 'Gemini 媒體',
+    microsoft_photodna: 'PhotoDNA',
+    sightengine: 'Sightengine',
+    openai_omni_moderation: 'OpenAI 審核',
+    strict_media_pre_review: '媒體先審',
+  };
+
+  function formatScanSummary(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s === 'null') return '';
+    return s.split(/\s*\|\s*/).filter(Boolean).map((seg) => {
+      const t = seg.trim();
+      if (t.startsWith('{') && t.endsWith('}')) {
+        try {
+          const p = JSON.parse(t);
+          if (p && typeof p === 'object' && ('detectedType' in p || 'layers' in p || 'score' in p)) {
+            const typeKey = String(p.detectedType || 'unknown').toLowerCase();
+            const typeLabel = SCAN_TYPE_LABELS[typeKey] || typeKey;
+            const layers = Array.isArray(p.layers) ? p.layers.map((l) => SCAN_LAYER_LABELS[l] || l).join('、') : '';
+            const reasons = Array.isArray(p.reasons) && p.reasons.length ? `命中：${p.reasons.join('、')}` : '無異常';
+            const parts = [`風險 ${Number(p.score || 0)}`, `類型 ${typeLabel}`];
+            if (layers) parts.push(`規則：${layers}`);
+            return `自動初審：${reasons}（${parts.join('｜')}）`;
+          }
+        } catch {}
+      }
+      return t;
+    }).join(' | ');
+  }
+
   const state = {
     view: 'files',
     user: null,
@@ -1308,6 +1358,11 @@
             : `<div class="queue-list" style="margin-top:0">${state.adminQueue
                 .map((f) => {
                   const flags = (() => { try { return JSON.parse(f.risk_flags || '[]'); } catch { return []; } })();
+                  const cleanReason = f.moderation_reason && f.moderation_reason !== 'null' ? String(f.moderation_reason) : '';
+                  const cleanSummary = formatScanSummary(f.scan_summary);
+                  const isStaleScan = /正在派發|自動掃描中|手動補掃中|背景安全審核中/.test(cleanSummary)
+                    && !/深度掃描通過|關鍵檔掃描通過|掃描通過|自動隔離|可疑特徵|已略過|派發失敗|掃描異常|管理員已核准/.test(cleanSummary)
+                    && (Date.now() - Number(f.created_at || 0)) > 15 * 60 * 1000;
                   return `
                     <div class="queue-item">
                       <div style="flex:1;min-width:220px">
@@ -1315,11 +1370,12 @@
                           <span class="file-name">${esc(f.filename)}</span>
                           <span class="badge badge-dark">${STATUS_LABELS[f.moderation_status] || f.moderation_status}</span>
                           <span class="badge badge-outline">風險 ${Number(f.risk_score || 0)}</span>
+                          ${isStaleScan ? '<span class="badge">掃描逾時，請補掃</span>' : ''}
                           ${flags.map((fl) => `<span class="badge">${CAT_LABELS[fl] || fl}</span>`).join('')}
                         </div>
                         <div class="file-sub">${esc(f.share_code)} · ${fmtBytes(f.size_bytes)} · 上傳者 ${esc(f.owner_name || '—')} · SHA256 ${esc((f.sha256 || '').slice(0, 14))}…</div>
-                        ${f.moderation_reason ? `<div style="font-size:12.5px;color:var(--ink-soft);margin-top:4px">${esc(f.moderation_reason)}</div>` : ''}
-                        ${f.scan_summary ? `<div style="font-size:12px;color:var(--muted);margin-top:3px">掃描：${esc(f.scan_summary)}</div>` : ''}
+                        ${cleanReason ? `<div style="font-size:12.5px;color:var(--ink-soft);margin-top:4px">${esc(cleanReason)}</div>` : ''}
+                        ${cleanSummary ? `<div style="font-size:12px;color:var(--muted);margin-top:3px">掃描：${esc(cleanSummary)}</div>` : ''}
                       </div>
                       <div class="row-actions">
                         ${f.moderation_status === 'rejected'
@@ -2569,8 +2625,8 @@
           <div class="inspector-item"><span class="inspector-label">MIME 類型</span><span class="inspector-val file-sub">${esc(f.mime_type || '—')}</span></div>
           <div class="inspector-item"><span class="inspector-label">風險標籤</span><span class="inspector-val">${flags.length ? flags.map((fl) => CAT_LABELS[fl] || fl).join('、') : '無'}</span></div>
           <div class="inspector-item" style="grid-column:span 2"><span class="inspector-label">SHA-256 指紋</span><span class="inspector-val file-sub">${esc(f.sha256 || '—')}</span></div>
-          <div class="inspector-item" style="grid-column:span 2"><span class="inspector-label">自動審核原因</span><span class="inspector-val">${esc(f.moderation_reason || '—')}</span></div>
-          <div class="inspector-item" style="grid-column:span 2"><span class="inspector-label">ClamAV / YARA 掃描紀錄</span><span class="inspector-val">${esc(f.scan_summary || '尚未執行深度掃描')}</span></div>
+          <div class="inspector-item" style="grid-column:span 2"><span class="inspector-label">自動審核原因</span><span class="inspector-val">${esc(f.moderation_reason && f.moderation_reason !== 'null' ? f.moderation_reason : '—')}</span></div>
+          <div class="inspector-item" style="grid-column:span 2"><span class="inspector-label">ClamAV / YARA 掃描紀錄</span><span class="inspector-val">${esc(formatScanSummary(f.scan_summary) || '尚未執行深度掃描')}</span></div>
         </div>
 
         <div class="preview-box">
